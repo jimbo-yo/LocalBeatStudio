@@ -37,8 +37,13 @@ with `suffix` flac, or a phone copy tagged `LOCALBEAT_SOURCE=CD` (written by
 
 - Tested on Linux (Fedora, Ubuntu) and Windows (MSVC). Personal machine/SSH
   details live in `CLAUDE.local.md` (gitignored).
-- Running bash scripts from Windows checkouts in WSL needs CRLF stripped;
-  committed files are LF.
+- **Windows checkouts have CRLF line endings** (git `core.autocrlf=true`;
+  the committed files are LF). Scripts or config copied from one to WSL, the Mac server or another Linux machine break. Copy from git instead (`git show
+  HEAD:path`, after committing) or from a WSL/Linux clone, and check before
+  running: `grep -lc $'\r' FILES` must list nothing. On 2026-11-28 a server
+  install staged from the Windows checkout failed with `env: 'bash\r': No
+  such file or directory` (LocalBeatServer CLAUDE.md, "Copying from a
+  Windows checkout").
 - The music libraries are NOT synced between machines (the server will become
   the one copy: `docs/server-library.md`).
 
