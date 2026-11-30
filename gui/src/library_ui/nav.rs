@@ -142,7 +142,7 @@ impl NavHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library_ui::{GroupKind, GroupView};
+    use crate::library_ui::explore::{GroupKind, GroupView};
 
     #[test]
     fn back_and_forward_preserve_scroll() {

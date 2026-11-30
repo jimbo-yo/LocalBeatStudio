@@ -23,7 +23,7 @@ use crate::theme::{self, Icon, Kind};
 
 mod explore;
 mod nav;
-pub use explore::{GroupKind, GroupView};
+pub use explore::GroupView;
 pub use nav::NavView;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -151,12 +151,14 @@ type ScanResult = Result<(Arc<Library>, ScanStats, ServerView), String>;
 
 pub struct LibraryUi {
     settings: Settings,
-    /// Genres, moods and decades of `lib` (keyed by its address).
-    browse: Option<(usize, Arc<localbeat_core::browse::Browse>)>,
+    /// Genres, moods, occasions and decades of `lib` (keyed by address + include_christmas).
+    browse: Option<((usize, bool), Arc<localbeat_core::browse::Browse>)>,
     /// Unified Back/Forward navigation history for the LIBRARY section.
     nav: nav::NavHistory,
     /// Explore's genres by size (else A–Z).
     genres_by_size: bool,
+    /// Include cross-cutting Christmas songs in non-Christmas Explore views & Shuffle all.
+    include_christmas: bool,
     /// While the music server isn't connected: when to look again. A slow
     /// first answer (the tunnel waking up) left the library without the
     /// server's albums until a restart.
@@ -265,6 +267,7 @@ impl LibraryUi {
             browse: None,
             nav: nav::NavHistory::default(),
             genres_by_size: true,
+            include_christmas: false,
             server_retry: None,
             retrying: false,
             catalogue_check: None,

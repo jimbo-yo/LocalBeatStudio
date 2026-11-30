@@ -118,14 +118,30 @@ pub fn song_from(s: &Settings, v: &Value) -> Option<Song> {
                 .collect()
         })
         .unwrap_or_default();
-    let ai_enriched = v["aiEnriched"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let str_opt = |k: &str| v[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let occasions: Vec<String> = v["occasions"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|o| o.as_str().or_else(|| o["name"].as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let song_year = v["songYear"]
+        .as_u64()
+        .filter(|&y| (1000..=9999).contains(&y))
+        .map(|y| y as u16);
+    let ai_enriched = str_opt("aiEnriched");
     Some(Song {
         path: song_path(s, &album_id, &id, &suffix),
         size: v["size"].as_u64().unwrap_or(0),
         mtime: added,
         ctime: 0,
         ctime_nsec: 0,
-        tag_schema: 1,
+        tag_schema: 2,
         added,
         title: st("title"),
         artist: st("artist"),
@@ -137,6 +153,12 @@ pub fn song_from(s: &Settings, v: &Value) -> Option<Song> {
         genre: genres.first().cloned(),
         genres,
         moods,
+        energy: str_opt("energy"),
+        tempo: str_opt("tempo"),
+        vocal: str_opt("vocal"),
+        familiarity: str_opt("familiarity"),
+        occasions,
+        song_year,
         ai_enriched,
         seconds: v["duration"].as_f64().unwrap_or(0.0),
         codec: codec(&suffix).to_string(),
@@ -441,6 +463,24 @@ mod tests {
         let drm = song_from(&s, &json!({"id": "s2", "albumId": "a1", "suffix": "m4p"})).unwrap();
         assert!(drm.drm);
         assert!(song_from(&s, &json!({"id": "s3", "suffix": "flac"})).is_none());
+
+        // v2 per-song AI metadata fields from LocalBeatServer.
+        let v2 = song_from(&s, &json!({
+            "id": "s9", "albumId": "a9", "suffix": "flac", "title": "River",
+            "genres": [{"name": "Folk & Country"}, {"name": "Singer-Songwriter"}, {"name": "Christmas"}],
+            "moods": ["Melancholy", "Acoustic"],
+            "energy": "Low", "tempo": "Slow", "vocal": "Vocal", "familiarity": "Deep cut",
+            "occasions": ["Rainy Day", "Unwinding"], "songYear": 1971, "aiEnriched": "v2"
+        })).unwrap();
+        assert_eq!(v2.genres, ["Folk & Country", "Singer-Songwriter", "Christmas"]);
+        assert_eq!(v2.moods, ["Melancholy", "Acoustic"]);
+        assert_eq!(v2.energy.as_deref(), Some("Low"));
+        assert_eq!(v2.tempo.as_deref(), Some("Slow"));
+        assert_eq!(v2.vocal.as_deref(), Some("Vocal"));
+        assert_eq!(v2.familiarity.as_deref(), Some("Deep cut"));
+        assert_eq!(v2.occasions, ["Rainy Day", "Unwinding"]);
+        assert_eq!(v2.song_year, Some(1971));
+        assert_eq!(v2.ai_enriched.as_deref(), Some("v2"));
     }
 
     #[test]

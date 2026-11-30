@@ -29,8 +29,12 @@ To make a playlist from songs you know or found elsewhere (a web page, your own 
 with one 'Artist - Title' per line; only 'found' songs are certainly in the library, 'close' ones are \
 suggestions to confirm with the user, 'not_found' ones aren't there. Tell the user what was found and \
 what is missing, then create_playlist with the found song IDs (in the order wanted). Use search_songs \
-and library_summary to see what the library holds (genres, decades by original release year). \
-Song and playlist IDs come only from these tools. Ask the user before deleting a playlist.";
+and library_summary to explore what the library holds by genre, mood, occasion (e.g. 'Dinner Party', \
+'Walking in the Woods', 'Road Trip', 'Children\\'s Gathering'), energy (Low/Medium/High), tempo (Slow/Mid/Fast), \
+vocal (Vocal/Instrumental/Spoken), familiarity ('Hit', 'Album cut', 'Deep cut' — great for rediscovering \
+forgotten songs), and decade (using original recording year). Christmas songs are excluded by default unless \
+include_christmas=true or genre includes 'Christmas'. Song and playlist IDs come only from these tools. \
+Ask the user before deleting a playlist.";
 
 pub fn run() -> Result<bool> {
     let mut server = Server::default();
@@ -58,9 +62,27 @@ struct Song {
     album: String,
     /// The album's original release year (0: unknown).
     year: u32,
+    /// Original recording year when different from album year (0: none).
+    song_year: u32,
     genres: Vec<String>,
+    moods: Vec<String>,
+    occasions: Vec<String>,
+    energy: String,
+    tempo: String,
+    vocal: String,
+    familiarity: String,
     seconds: u64,
     suffix: String,
+}
+
+impl Song {
+    fn effective_year(&self) -> u32 {
+        if self.song_year > 0 { self.song_year } else { self.year }
+    }
+
+    fn is_christmas(&self) -> bool {
+        self.genres.iter().any(|g| norm(g) == "christmas")
+    }
 }
 
 struct Library {
@@ -150,14 +172,32 @@ impl Server {
                     if genres.is_empty() && !st(v, "genre").is_empty() {
                         genres.push(st(v, "genre"));
                     }
+                    let str_list = |k: &str| -> Vec<String> {
+                        v[k].as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| x.as_str().or_else(|| x["name"].as_str()))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    };
                     let year = v["albumId"].as_str().and_then(|a| years.get(a)).copied().filter(|&y| y > 0).unwrap_or(v["year"].as_u64().unwrap_or(0) as u32);
+                    let song_year = v["songYear"].as_u64().filter(|&y| (1000..=9999).contains(&y)).unwrap_or(0) as u32;
                     Song {
                         id: st(v, "id"),
                         artist: st(v, "artist"),
                         title: st(v, "title"),
                         album: st(v, "album"),
                         year,
+                        song_year,
                         genres,
+                        moods: str_list("moods"),
+                        occasions: str_list("occasions"),
+                        energy: st(v, "energy"),
+                        tempo: st(v, "tempo"),
+                        vocal: st(v, "vocal"),
+                        familiarity: st(v, "familiarity"),
                         seconds: v["duration"].as_u64().unwrap_or(0),
                         suffix: st(v, "suffix"),
                     }
@@ -288,14 +328,34 @@ impl Server {
     fn summary(&mut self) -> Result<Value> {
         let lib = self.library()?;
         let mut genres: HashMap<&str, usize> = HashMap::new();
+        let mut moods: HashMap<&str, usize> = HashMap::new();
+        let mut occasions: HashMap<&str, usize> = HashMap::new();
+        let mut energy: HashMap<&str, usize> = HashMap::new();
+        let mut familiarity: HashMap<&str, usize> = HashMap::new();
         let mut decades: BTreeMap<u32, usize> = BTreeMap::new();
         let mut artists: HashMap<&str, usize> = HashMap::new();
         let mut formats: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut christmas_songs = 0usize;
         for s in &lib.songs {
+            if s.is_christmas() {
+                christmas_songs += 1;
+            }
             for g in &s.genres {
                 *genres.entry(g.as_str()).or_default() += 1;
             }
-            *decades.entry(s.year / 10 * 10).or_default() += 1;
+            for m in &s.moods {
+                *moods.entry(m.as_str()).or_default() += 1;
+            }
+            for o in &s.occasions {
+                *occasions.entry(o.as_str()).or_default() += 1;
+            }
+            if !s.energy.is_empty() {
+                *energy.entry(s.energy.as_str()).or_default() += 1;
+            }
+            if !s.familiarity.is_empty() {
+                *familiarity.entry(s.familiarity.as_str()).or_default() += 1;
+            }
+            *decades.entry(s.effective_year() / 10 * 10).or_default() += 1;
             *artists.entry(s.artist.as_str()).or_default() += 1;
             *formats.entry(s.suffix.as_str()).or_default() += 1;
         }
@@ -312,9 +372,14 @@ impl Server {
             "albums": lib.albums,
             "artists": artist_count,
             "hours": lib.songs.iter().map(|s| s.seconds).sum::<u64>() / 3600,
+            "christmas_songs": christmas_songs,
             "formats": formats,
             "decades_by_original_release": decades,
             "top_genres_by_songs": top(genres, 40),
+            "moods_by_songs": top(moods, 30),
+            "occasions_by_songs": top(occasions, 30),
+            "energy_by_songs": top(energy, 10),
+            "familiarity_by_songs": top(familiarity, 10),
             "top_artists_by_songs": top(artists, 30),
         }))
     }
@@ -335,37 +400,8 @@ impl Server {
     }
 
     fn search(&mut self, a: &Value) -> Result<Value> {
-        let field = |k: &str| a[k].as_str().map(norm).filter(|s| !s.is_empty());
-        let (query, artist, album, genre) = (field("query"), field("artist"), field("album"), field("genre"));
-        let (mut from, mut to) = (a["year_from"].as_u64().map(|y| y as u32), a["year_to"].as_u64().map(|y| y as u32));
-        if let Some(d) = decade(&a["decade"])? {
-            from = Some(d);
-            to = Some(d + 9);
-        }
-        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
-        let limit = a["limit"].as_u64().unwrap_or(100).clamp(1, 500) as usize;
         let lib = self.library()?;
-        let hits: Vec<&Song> = lib
-            .songs
-            .iter()
-            .filter(|s| {
-                query.as_ref().is_none_or(|q| [&s.artist, &s.title, &s.album].iter().any(|x| norm(x).contains(q.as_str())))
-                    && artist.as_ref().is_none_or(|q| norm(&s.artist).contains(q.as_str()))
-                    && album.as_ref().is_none_or(|q| norm(&s.album).contains(q.as_str()))
-                    && genre.as_ref().is_none_or(|q| s.genres.iter().any(|g| norm(g).contains(q.as_str())))
-                    && from.is_none_or(|y| s.year >= y)
-                    && to.is_none_or(|y| s.year > 0 && s.year <= y)
-            })
-            .collect();
-        let total = hits.len();
-        let mut sorted = hits;
-        sorted.sort_by_cached_key(|s| (norm(&s.artist), s.year, norm(&s.album), norm(&s.title)));
-        let page: Vec<String> = sorted.into_iter().skip(offset).take(limit).map(song_line).collect();
-        let shown = if page.is_empty() { "none shown".to_string() } else { format!("showing {}-{}", offset + 1, offset + page.len()) };
-        Ok(Value::String(format!(
-            "{total} songs match ({shown}). Lines: id | artist | title | album | original year | genres | length\n{}",
-            page.join("\n")
-        )))
+        search_in_songs(&lib.songs, a)
     }
 
     fn match_songs(&mut self, a: &Value) -> Result<Value> {
@@ -418,9 +454,77 @@ fn decade(v: &Value) -> Result<Option<u32>> {
     Ok(Some(n / 10 * 10))
 }
 
+fn search_in_songs(songs: &[Song], a: &Value) -> Result<Value> {
+    let field = |k: &str| a[k].as_str().map(norm).filter(|s| !s.is_empty());
+    let (query, artist, album, genre) = (field("query"), field("artist"), field("album"), field("genre"));
+    let (mood, occasion, energy, tempo, vocal, familiarity) = (
+        field("mood"),
+        field("occasion"),
+        field("energy"),
+        field("tempo"),
+        field("vocal"),
+        field("familiarity"),
+    );
+    let include_christmas = a["include_christmas"].as_bool().unwrap_or(false)
+        || genre.as_deref().is_some_and(|g| g.contains("christmas"));
+    let (mut from, mut to) = (a["year_from"].as_u64().map(|y| y as u32), a["year_to"].as_u64().map(|y| y as u32));
+    if let Some(d) = decade(&a["decade"])? {
+        from = Some(d);
+        to = Some(d + 9);
+    }
+    let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = a["limit"].as_u64().unwrap_or(100).clamp(1, 500) as usize;
+    let hits: Vec<&Song> = songs
+        .iter()
+        .filter(|s| {
+            let y = s.effective_year();
+            (include_christmas || !s.is_christmas())
+                && query.as_ref().is_none_or(|q| [&s.artist, &s.title, &s.album].iter().any(|x| norm(x).contains(q.as_str())))
+                && artist.as_ref().is_none_or(|q| norm(&s.artist).contains(q.as_str()))
+                && album.as_ref().is_none_or(|q| norm(&s.album).contains(q.as_str()))
+                && genre.as_ref().is_none_or(|q| s.genres.iter().any(|g| norm(g).contains(q.as_str())))
+                && mood.as_ref().is_none_or(|q| s.moods.iter().any(|m| norm(m).contains(q.as_str())))
+                && occasion.as_ref().is_none_or(|q| s.occasions.iter().any(|o| norm(o).contains(q.as_str())))
+                && energy.as_ref().is_none_or(|q| norm(&s.energy) == q.as_str())
+                && tempo.as_ref().is_none_or(|q| norm(&s.tempo) == q.as_str())
+                && vocal.as_ref().is_none_or(|q| norm(&s.vocal) == q.as_str())
+                && familiarity.as_ref().is_none_or(|q| norm(&s.familiarity) == q.as_str())
+                && from.is_none_or(|min_y| y >= min_y)
+                && to.is_none_or(|max_y| y > 0 && y <= max_y)
+        })
+        .collect();
+    let total = hits.len();
+    let mut sorted = hits;
+    sorted.sort_by_cached_key(|s| (norm(&s.artist), s.effective_year(), norm(&s.album), norm(&s.title)));
+    let page: Vec<String> = sorted.into_iter().skip(offset).take(limit).map(song_line).collect();
+    let shown = if page.is_empty() { "none shown".to_string() } else { format!("showing {}-{}", offset + 1, offset + page.len()) };
+    Ok(Value::String(format!(
+        "{total} songs match ({shown}). Lines: id | artist | title | album | year | genres | moods | occasions | attrs | length\n{}",
+        page.join("\n")
+    )))
+}
+
 fn song_line(s: &Song) -> String {
-    let year = if s.year > 0 { s.year.to_string() } else { "?".into() };
-    format!("{} | {} | {} | {} | {} | {} | {}:{:02}", s.id, s.artist, s.title, s.album, year, s.genres.join(", "), s.seconds / 60, s.seconds % 60)
+    let y = s.effective_year();
+    let year = if y > 0 { y.to_string() } else { "?".into() };
+    let attrs: Vec<&str> = [s.energy.as_str(), s.tempo.as_str(), s.vocal.as_str(), s.familiarity.as_str()]
+        .into_iter()
+        .filter(|x| !x.is_empty())
+        .collect();
+    format!(
+        "{} | {} | {} | {} | {} | {} | {} | {} | {} | {}:{:02}",
+        s.id,
+        s.artist,
+        s.title,
+        s.album,
+        year,
+        s.genres.join(", "),
+        s.moods.join(", "),
+        s.occasions.join(", "),
+        attrs.join("/"),
+        s.seconds / 60,
+        s.seconds % 60
+    )
 }
 
 fn text(a: &Value, k: &str) -> Result<String> {
@@ -494,7 +598,7 @@ pub fn tools() -> Vec<Value> {
     let song_ids = json!({ "type": "array", "items": { "type": "string" }, "description": "Song IDs from match_songs or search_songs, in order" });
     vec![
         tool("library_summary", "Library summary",
-            "What the music library holds: numbers of songs, albums and artists, formats, songs per decade (original release), the biggest genres and artists.",
+            "What the music library holds: counts of songs, albums, artists, Christmas songs, formats, decades (by original recording year), top genres, moods, occasions, energy levels, familiarity (Hit / Album cut / Deep cut), and artists.",
             true, false, json!({}), &[]),
         tool("list_artists", "List artists",
             "Every artist in the library with their number of songs, optionally only those with a genre.",
@@ -503,13 +607,20 @@ pub fn tools() -> Vec<Value> {
                 "min_songs": { "type": "integer", "description": "Leave out artists with fewer songs" },
             }), &[]),
         tool("search_songs", "Search songs",
-            "Songs in the library, filtered: text in artist/title/album, artist, album, genre, decade or years (original release). Compact lines with song IDs; paged.",
+            "Songs in the library, filtered by text, artist, album, genre, mood, occasion, energy, tempo, vocal, familiarity, or decade/years (by original recording year). Christmas songs are excluded unless include_christmas=true or genre includes 'Christmas'. Compact lines with song IDs; paged.",
             true, false, json!({
                 "query": { "type": "string", "description": "Text anywhere in artist, title or album" },
                 "artist": { "type": "string" },
                 "album": { "type": "string" },
                 "genre": { "type": "string" },
-                "decade": { "type": ["integer", "string"], "description": "e.g. 1970 or \"70s\"" },
+                "mood": { "type": "string", "description": "e.g. Chill, Driving, Melancholy, Acoustic" },
+                "occasion": { "type": "string", "description": "e.g. Dinner Party, Road Trip, Walking in the Woods, Studying, Working Out, Children's Gathering" },
+                "energy": { "type": "string", "enum": ["Low", "Medium", "High"] },
+                "tempo": { "type": "string", "enum": ["Slow", "Mid", "Fast"] },
+                "vocal": { "type": "string", "enum": ["Vocal", "Instrumental", "Spoken"] },
+                "familiarity": { "type": "string", "enum": ["Hit", "Album cut", "Deep cut"], "description": "Use 'Deep cut' to rediscover lesser-known tracks" },
+                "include_christmas": { "type": "boolean", "description": "Default false; set true to include Christmas songs" },
+                "decade": { "type": ["integer", "string"], "description": "e.g. 1970 or \"70s\" (uses song recording year when known)" },
                 "year_from": { "type": "integer" },
                 "year_to": { "type": "integer" },
                 "offset": { "type": "integer", "description": "Skip this many (paging)" },
@@ -602,5 +713,40 @@ mod tests {
         assert_eq!(decade(&json!("00s")).unwrap(), Some(2000));
         assert_eq!(decade(&Value::Null).unwrap(), None);
         assert!(decade(&json!("soon")).is_err());
+    }
+
+    #[test]
+    fn search_filters_v2_attributes_and_excludes_christmas_by_default() {
+        let songs = vec![
+            Song {
+                id: "s1".into(), artist: "Nick Drake".into(), title: "Riverman".into(), album: "Five Leaves Left".into(),
+                year: 1969, song_year: 0, genres: vec!["Folk & Country".into(), "Contemporary Folk".into()],
+                moods: vec!["Melancholy".into(), "Acoustic".into()], occasions: vec!["Walking in the Woods".into(), "Rainy Day".into()],
+                energy: "Low".into(), tempo: "Slow".into(), vocal: "Vocal".into(), familiarity: "Deep cut".into(),
+                seconds: 240, suffix: "flac".into(),
+            },
+            Song {
+                id: "s2".into(), artist: "Bing Crosby".into(), title: "White Christmas".into(), album: "Holiday Comp".into(),
+                year: 1995, song_year: 1942, genres: vec!["Jazz".into(), "Vocal Jazz".into(), "Christmas".into()],
+                moods: vec!["Nostalgic".into()], occasions: vec!["Dinner Party".into()],
+                energy: "Low".into(), tempo: "Slow".into(), vocal: "Vocal".into(), familiarity: "Hit".into(),
+                seconds: 185, suffix: "flac".into(),
+            },
+        ];
+
+        // Default excludes Christmas even when filtering Low energy.
+        let r = search_in_songs(&songs, &json!({ "energy": "Low" })).unwrap();
+        let text = r.as_str().unwrap();
+        assert!(text.contains("1 songs match"));
+        assert!(text.contains("Riverman"));
+        assert!(!text.contains("White Christmas"));
+
+        // Explicit occasion + familiarity filter finds the deep cut.
+        let r2 = search_in_songs(&songs, &json!({ "occasion": "walking in the woods", "familiarity": "Deep cut" })).unwrap();
+        assert!(r2.as_str().unwrap().contains("Riverman"));
+
+        // Asking for Christmas (or include_christmas=true) + 1940s decade via song_year finds Bing Crosby!
+        let r3 = search_in_songs(&songs, &json!({ "genre": "Christmas", "decade": "1940s" })).unwrap();
+        assert!(r3.as_str().unwrap().contains("White Christmas"));
     }
 }

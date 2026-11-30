@@ -17,6 +17,7 @@ use localbeat_core::secure_read::SectorSource;
 use localbeat_core::{cover, lock};
 use localbeat_platform::drive::{self, Drive, DriveIdentity};
 
+pub mod ai_run;
 pub mod cover_apply;
 pub mod join;
 pub mod notify;
@@ -571,6 +572,21 @@ pub fn rip_disc(path: &str, s: &Settings, opts: &Options, fe: &dyn Frontend) -> 
             Err(e) => {
                 fe.event(Event::Note(format!("CUETools repair failed: {e:#}")));
                 fe.event(Event::RepairDone { repaired: Vec::new(), missing: rejected_now.clone() });
+            }
+        }
+    }
+
+    // Optional automatic AI enrichment (ADR-0001): runs on local FLAC files
+    // after eject and before queuing for the music server, so files arrive
+    // already tagged. Never fails the rip if offline or API errors occur.
+    if wrote {
+        let prefs = config::Prefs::load(s);
+        if prefs.ai.enabled() && prefs.ai.auto_enrich_on_rip {
+            fe.event(Event::Stage("Enriching genres, moods & attributes with AI".into()));
+            match ai_run::enrich_ripped_album_dir(s, &prefs, &plan.album_dir) {
+                Ok(msg) if !msg.is_empty() => fe.event(Event::Note(msg)),
+                Ok(_) => {}
+                Err(e) => fe.event(Event::Note(format!("AI enrichment skipped (will catch on next run): {e:#}"))),
             }
         }
     }

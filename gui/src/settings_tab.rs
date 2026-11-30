@@ -19,6 +19,7 @@ enum Msg {
     Installed(&'static str, Answer<String>),
     Drives(Answer<Vec<DriveRow>>),
     Connection(Answer<()>),
+    AiTest(Answer<String>),
 }
 
 /// Optional tools installed on this computer (checked in the background).
@@ -52,6 +53,9 @@ pub struct SettingsTab {
     drives: Option<Answer<Vec<DriveRow>>>,
     finding_drives: bool,
     connection: Option<Answer<()>>,
+    ai_test: Option<Answer<String>>,
+    ai_testing: bool,
+    show_ai_key: bool,
     status: crate::server_status::StatusWindow,
     /// Set by a button: the app starts itself again (new folders).
     pub restart_wanted: bool,
@@ -165,6 +169,9 @@ impl SettingsTab {
             drives: None,
             finding_drives: false,
             connection: None,
+            ai_test: None,
+            ai_testing: false,
+            show_ai_key: false,
             status: Default::default(),
             restart_wanted: false,
             open_invite_modal: false,
@@ -210,6 +217,10 @@ impl SettingsTab {
                     self.drives = Some(r);
                 }
                 Msg::Connection(r) => self.connection = Some(r),
+                Msg::AiTest(r) => {
+                    self.ai_testing = false;
+                    self.ai_test = Some(r);
+                }
             }
         }
         log
@@ -224,6 +235,8 @@ impl SettingsTab {
             self.server_card(ui, s, prefs);
             ui.add_space(12.0);
             self.folders_card(ui, s, prefs);
+            ui.add_space(12.0);
+            self.ai_card(ui, s, prefs);
             ui.add_space(12.0);
             self.phone_card(ui, phone);
             if prefs.is_admin() {
@@ -359,6 +372,138 @@ impl SettingsTab {
                     if theme::button(ui, Some(theme::Icon::Refresh), "Restart now", theme::Kind::Primary).clicked() {
                         self.restart_wanted = true;
                     }
+                }
+            });
+        });
+    }
+
+    fn ai_card(&mut self, ui: &mut egui::Ui, s: &Settings, prefs: &mut Prefs) {
+        let ctx = ui.ctx().clone();
+        let p = theme::pal(ui);
+        theme::card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("AI enrichment").font(theme::medium(16.0)).color(p.text));
+            ui.small("Automates song-level genres, moods, occasions, energy, tempo, vocal and familiarity tagging (new CD rips + bulk backfill).");
+            ui.add_space(6.0);
+
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                ui.add_sized([130.0, 24.0], egui::Label::new(RichText::new("Provider").color(p.dim)));
+                let prev = prefs.ai.provider;
+                egui::ComboBox::from_id_salt("settings-ai-provider")
+                    .selected_text(prefs.ai.provider.label())
+                    .show_ui(ui, |ui| {
+                        for kind in config::AiProviderKind::ALL {
+                            ui.selectable_value(&mut prefs.ai.provider, kind, kind.label());
+                        }
+                    });
+                if prefs.ai.provider != prev {
+                    prefs.ai.model = prefs.ai.provider.default_model().to_string();
+                    prefs.ai.base_url = prefs.ai.provider.default_base_url().to_string();
+                    self.ai_test = None;
+                    changed = true;
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.add_sized([130.0, 24.0], egui::Label::new(RichText::new("Model").color(p.dim)));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut prefs.ai.model)
+                            .hint_text(prefs.ai.provider.default_model())
+                            .desired_width(240.0),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                egui::ComboBox::from_id_salt("settings-ai-model-preset")
+                    .width(170.0)
+                    .selected_text("Presets")
+                    .show_ui(ui, |ui| {
+                        for preset in prefs.ai.provider.preset_models() {
+                            if ui.selectable_label(prefs.ai.model == *preset, *preset).clicked() {
+                                prefs.ai.model = (*preset).to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+
+            ui.horizontal(|ui| {
+                ui.add_sized([130.0, 24.0], egui::Label::new(RichText::new("API key").color(p.dim)));
+                let edit = egui::TextEdit::singleline(&mut prefs.ai.api_key)
+                    .password(!self.show_ai_key)
+                    .hint_text(if prefs.ai.provider == config::AiProviderKind::OpenAiCompat {
+                        "API key (leave blank for local Ollama)"
+                    } else {
+                        "Paste API key (saved locally in localbeat.json)"
+                    })
+                    .desired_width(340.0);
+                if ui.add(edit).changed() {
+                    changed = true;
+                }
+                let eye = if self.show_ai_key { "Hide" } else { "Show" };
+                if ui.small_button(eye).clicked() {
+                    self.show_ai_key = !self.show_ai_key;
+                }
+            });
+
+            if prefs.ai.provider == config::AiProviderKind::OpenAiCompat {
+                ui.horizontal(|ui| {
+                    ui.add_sized([130.0, 24.0], egui::Label::new(RichText::new("Base URL").color(p.dim)));
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut prefs.ai.base_url)
+                                .hint_text("https://api.openai.com/v1 or http://localhost:11434/v1")
+                                .desired_width(340.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+            }
+
+            ui.add_space(4.0);
+            if ui
+                .checkbox(&mut prefs.ai.auto_enrich_on_rip, "Auto-enrich newly ripped CDs before pushing to the music server")
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .checkbox(&mut prefs.ai.auto_apply_high_confidence, "Auto-apply high-confidence results (only queue exceptions for review)")
+                .changed()
+            {
+                changed = true;
+            }
+            if changed {
+                let _ = prefs.save(s);
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let can_test = prefs.ai.enabled() && !self.ai_testing;
+                if ui
+                    .add_enabled_ui(can_test, |ui| theme::button(ui, Some(theme::Icon::Refresh), "Test connection", theme::Kind::Secondary))
+                    .inner
+                    .clicked()
+                {
+                    let _ = prefs.save(s);
+                    self.ai_testing = true;
+                    self.ai_test = None;
+                    let ai = prefs.ai.clone();
+                    self.spawn(&ctx, move || Msg::AiTest(localbeat_core::ai_provider::test_connection(&ai).map_err(|e| format!("{e:#}"))));
+                }
+                if self.ai_testing {
+                    ui.spinner();
+                    ui.label("Testing…");
+                } else if let Some(res) = &self.ai_test {
+                    match res {
+                        Ok(msg) => ui.colored_label(theme::OK, msg),
+                        Err(e) => ui.colored_label(theme::WARN, e),
+                    };
                 }
             });
         });

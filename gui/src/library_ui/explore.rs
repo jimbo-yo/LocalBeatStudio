@@ -1,17 +1,20 @@
-//! Explore, and the genre, mood and decade pages, laid out like the phone
-//! app's (LocalBeat `docs/ui-refinement.md`, terms in its `GLOSSARY.md`).
+//! Explore, and the genre, mood, occasion, decade and Christmas pages
+//! (ADR-0001: song-aware groups, Albums | Songs switch, matching-song-only
+//! Play/Shuffle, Occasions, Energy/Familiarity filters, and default Christmas
+//! exclusion).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use eframe::egui::{self, Rect, RichText, Sense, Vec2, pos2, vec2};
-use localbeat_core::browse::{Browse, Group, decade_key};
+use localbeat_core::browse::{Browse, Group, decade_key, is_christmas, song_decade_key};
 use localbeat_core::library::{Library, norm, sort_name};
 
 use super::nav::NavView;
 use super::{Action, LibraryUi};
 use crate::theme::{self, Icon, Kind};
 
-/// Which genre, mood or decade page is open, and its filters.
+/// Which genre, mood, occasion, decade or Christmas page is open, and its filters.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GroupView {
     pub kind: GroupKind,
@@ -19,22 +22,40 @@ pub struct GroupView {
     pub key: String,
     /// On a genre page: the chosen subgenre.
     pub sub: Option<String>,
-    /// Decades on genre and mood pages, moods on decade pages.
+    /// Decades on genre/mood/occasion/Christmas pages, moods on decade pages.
     pub cross: Option<String>,
-    /// Genres on mood and decade pages.
+    /// Genres on mood, occasion, decade and Christmas pages.
     pub secondary: Option<String>,
+    /// Optional v2 Energy filter ("low" / "medium" / "high").
+    pub energy: Option<String>,
+    /// Optional v2 Familiarity filter ("hit" / "album cut" / "deep cut").
+    pub familiarity: Option<String>,
+    /// Show matching songs directly (true) or matching albums grid (false).
+    pub show_songs: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupKind {
     Genre,
     Mood,
+    Occasion,
     Decade,
+    Christmas,
 }
 
 impl GroupView {
     pub fn new(kind: GroupKind, key: impl Into<String>) -> GroupView {
-        GroupView { kind, key: key.into(), sub: None, cross: None, secondary: None }
+        let show_songs = matches!(kind, GroupKind::Mood | GroupKind::Occasion | GroupKind::Christmas);
+        GroupView {
+            kind,
+            key: key.into(),
+            sub: None,
+            cross: None,
+            secondary: None,
+            energy: None,
+            familiarity: None,
+            show_songs,
+        }
     }
 }
 
@@ -42,22 +63,26 @@ impl GroupView {
 const RECENT_STRIP: usize = 12;
 
 impl LibraryUi {
-    /// The genres, moods and decades of the library shown (built once per library).
+    /// The genres, moods, occasions, decades and Christmas groups of `lib`
+    /// (cached per library pointer + `include_christmas` toggle).
     pub(super) fn browse(&mut self, lib: &Arc<Library>) -> Arc<Browse> {
-        let id = Arc::as_ptr(lib) as usize;
+        let key = (Arc::as_ptr(lib) as usize, self.include_christmas);
         match &self.browse {
-            Some((k, b)) if *k == id => b.clone(),
+            Some((k, b)) if *k == key => b.clone(),
             _ => {
-                let b = Arc::new(Browse::new(lib));
-                self.browse = Some((id, b.clone()));
+                let b = Arc::new(Browse::build(lib, self.include_christmas));
+                self.browse = Some((key, b.clone()));
                 b
             }
         }
     }
 
     /// The group page for a genre name on an album or song ("Jangle Pop" opens
-    /// its genre with that subgenre chosen).
+    /// its genre with that subgenre chosen; "Christmas" opens the Christmas page).
     pub(super) fn genre_view(&mut self, lib: &Arc<Library>, name: &str) -> Option<GroupView> {
+        if norm(name) == "christmas" {
+            return Some(GroupView::new(GroupKind::Christmas, "christmas"));
+        }
         let (key, sub) = self.browse(lib).find_genre(name)?;
         Some(GroupView { sub, ..GroupView::new(GroupKind::Genre, key) })
     }
@@ -67,14 +92,28 @@ impl LibraryUi {
         let p = theme::pal(ui);
         let subtitle = format!("{} albums · {} artists · {} songs", lib.albums.len(), lib.artists.len(), lib.songs.len());
         theme::page_header(ui, "Explore", &subtitle, |ui| {
-            // Right to left: Shuffle all, then Random album.
+            // Right to left: Shuffle all (excludes Christmas unless toggled), then Random album.
             if !lib.albums.is_empty() && theme::button(ui, Some(Icon::Disc), "Random album", Kind::Secondary).clicked() {
-                let a = (super::rand_u64() as usize) % lib.albums.len();
+                let pool: Vec<usize> = (0..lib.albums.len())
+                    .filter(|&ai| {
+                        self.include_christmas
+                            || lib.albums[ai].songs.iter().any(|&si| !is_christmas(&lib.songs[si]))
+                    })
+                    .collect();
+                let a = if pool.is_empty() {
+                    (super::rand_u64() as usize) % lib.albums.len()
+                } else {
+                    pool[(super::rand_u64() as usize) % pool.len()]
+                };
                 self.actions.push(Action::Play(lib.albums[a].songs.clone(), 0));
                 self.actions.push(Action::OpenAlbum(a));
             }
             if theme::button(ui, Some(Icon::Shuffle), "Shuffle all", Kind::Primary).clicked() {
-                self.actions.push(Action::Shuffle(lib.albums.iter().flat_map(|a| a.songs.iter().copied()).collect()));
+                self.actions.push(Action::Shuffle(b.shuffle_all_songs(lib)));
+            }
+            if b.christmas.is_some() {
+                ui.checkbox(&mut self.include_christmas, "Include Christmas")
+                    .on_hover_text("Include Christmas songs in Shuffle all and normal Genre, Mood, Occasion & Decade views");
             }
         });
         let out = self.scroll_area("explore").show(ui, |ui| {
@@ -102,23 +141,59 @@ impl LibraryUi {
             });
             ui.add_space(14.0);
 
-            // ---- Moods (largest first)
+            // ---- Moods (largest first, by song count)
             theme::section_label(ui, "Moods");
             ui.add_space(4.0);
             if b.moods.is_empty() {
                 ui.label(RichText::new("No mood tags yet. Use AI Genres & Moods (Tools) to add them.").color(p.dim));
             } else {
                 let mut moods: Vec<&Group> = b.moods.iter().collect();
-                moods.sort_by(|x, y| y.albums.len().cmp(&x.albums.len()).then_with(|| sort_name(&x.name).cmp(&sort_name(&y.name))));
+                moods.sort_by(|x, y| {
+                    y.songs
+                        .len()
+                        .cmp(&x.songs.len())
+                        .then_with(|| y.albums.len().cmp(&x.albums.len()))
+                        .then_with(|| sort_name(&x.name).cmp(&sort_name(&y.name)))
+                });
                 ui.horizontal_wrapped(|ui| {
                     for m in moods {
-                        if chip(ui, &format!("{}  {}", m.name, m.albums.len()), Tint::Mood, false).clicked() {
+                        let count = if !m.songs.is_empty() { m.songs.len() } else { m.albums.len() };
+                        if chip(ui, &format!("{}  {count}", m.name), Tint::Mood, false).clicked() {
                             self.actions.push(Action::OpenGroup(GroupView::new(GroupKind::Mood, m.key.clone())));
                         }
                     }
                 });
             }
-            ui.add_space(16.0);
+            ui.add_space(14.0);
+
+            // ---- Occasions (v2 song-level settings/activities) + Christmas shortcut
+            if !b.occasions.is_empty() || b.christmas.is_some() {
+                theme::section_label(ui, "Occasions");
+                ui.add_space(4.0);
+                let mut occs: Vec<&Group> = b.occasions.iter().collect();
+                occs.sort_by(|x, y| {
+                    y.songs
+                        .len()
+                        .cmp(&x.songs.len())
+                        .then_with(|| sort_name(&x.name).cmp(&sort_name(&y.name)))
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for o in occs {
+                        if chip(ui, &format!("{}  {}", o.name, o.songs.len()), Tint::Occasion, false).clicked() {
+                            self.actions.push(Action::OpenGroup(GroupView::new(GroupKind::Occasion, o.key.clone())));
+                        }
+                    }
+                    if let Some(xmas) = &b.christmas {
+                        if chip(ui, &format!("Christmas  {}", xmas.songs.len()), Tint::Plain, false)
+                            .on_hover_text("All Christmas songs across every genre")
+                            .clicked()
+                        {
+                            self.actions.push(Action::OpenGroup(GroupView::new(GroupKind::Christmas, "christmas")));
+                        }
+                    }
+                });
+                ui.add_space(16.0);
+            }
 
             // ---- Genres, by size or A–Z, in an even multi-column grid with cover art
             ui.horizontal(|ui| {
@@ -138,7 +213,14 @@ impl LibraryUi {
             } else {
                 let mut genres: Vec<_> = b.genres.iter().collect();
                 if self.genres_by_size {
-                    genres.sort_by(|x, y| y.group.albums.len().cmp(&x.group.albums.len()).then_with(|| sort_name(&x.group.name).cmp(&sort_name(&y.group.name))));
+                    genres.sort_by(|x, y| {
+                        y.group
+                            .songs
+                            .len()
+                            .cmp(&x.group.songs.len())
+                            .then_with(|| y.group.albums.len().cmp(&x.group.albums.len()))
+                            .then_with(|| sort_name(&x.group.name).cmp(&sort_name(&y.group.name)))
+                    });
                 }
                 let gap = 12.0;
                 let avail = (ui.available_width() - 4.0).max(200.0);
@@ -148,7 +230,11 @@ impl LibraryUi {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for g in row {
-                            let mut sub = format!("{} albums", g.group.albums.len());
+                            let mut sub = if !g.group.songs.is_empty() {
+                                format!("{} albums · {} songs", g.group.albums.len(), g.group.songs.len())
+                            } else {
+                                format!("{} albums", g.group.albums.len())
+                            };
                             if !g.subgenres.is_empty() {
                                 let names: Vec<&str> = g.subgenres.iter().take(3).map(|s| s.name.as_str()).collect();
                                 sub = format!("{sub} · {}", names.join(", "));
@@ -167,7 +253,7 @@ impl LibraryUi {
             }
             ui.add_space(14.0);
 
-            // ---- Decades, in an even multi-column grid with cover art (like the phone's DecadeCard)
+            // ---- Decades, in an even multi-column grid with cover art
             if !b.decades.is_empty() {
                 theme::section_label(ui, "Decades");
                 ui.add_space(4.0);
@@ -179,7 +265,13 @@ impl LibraryUi {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for d in row {
-                            let sub = if d.albums.len() == 1 { "1 album".into() } else { format!("{} albums", d.albums.len()) };
+                            let sub = if !d.songs.is_empty() {
+                                format!("{} albums · {} songs", d.albums.len(), d.songs.len())
+                            } else if d.albums.len() == 1 {
+                                "1 album".into()
+                            } else {
+                                format!("{} albums", d.albums.len())
+                            };
                             let cover_album = d.albums.first().copied();
                             if self.art_card(ui, lib, cover_album, &d.name, &sub, card_w, 64.0, 44.0).clicked() {
                                 self.actions.push(Action::OpenGroup(GroupView::new(GroupKind::Decade, d.key.clone())));
@@ -228,71 +320,111 @@ impl LibraryUi {
         if truncated { resp.on_hover_text(format!("{name}\n{sub}")) } else { resp }
     }
 
-    /// A genre, mood or decade: Play, Shuffle, filter chips, then the albums.
+    /// A genre, mood, occasion, decade or Christmas page: Play, Shuffle,
+    /// Albums | Songs switch, filter chips, then either the song list or album grid.
     pub(super) fn group_page(&mut self, ui: &mut egui::Ui, lib: &Arc<Library>, mut view: GroupView) {
         let b = self.browse(lib);
-        let (name, base, subgenres): (String, &[usize], &[Group]) = match view.kind {
+        let (name, base_group, subgenres): (String, &Group, &[Group]) = match view.kind {
             GroupKind::Genre => match b.genre(&view.key) {
-                Some(g) => (g.group.name.clone(), &g.group.albums, &g.subgenres),
+                Some(g) => (g.group.name.clone(), &g.group, &g.subgenres),
                 None => return self.go_back(),
             },
             GroupKind::Mood => match b.mood(&view.key) {
-                Some(g) => (g.name.clone(), &g.albums, &[]),
+                Some(g) => (g.name.clone(), g, &[]),
+                None => return self.go_back(),
+            },
+            GroupKind::Occasion => match b.occasion(&view.key) {
+                Some(g) => (g.name.clone(), g, &[]),
                 None => return self.go_back(),
             },
             GroupKind::Decade => match b.decade(&view.key) {
-                Some(g) => (g.name.clone(), &g.albums, &[]),
+                Some(g) => (g.name.clone(), g, &[]),
+                None => return self.go_back(),
+            },
+            GroupKind::Christmas => match &b.christmas {
+                Some(g) => (g.name.clone(), g, &[]),
                 None => return self.go_back(),
             },
         };
 
-        // The albums left after the subgenre and the two chip rows.
-        let in_sub: Vec<usize> = match view.sub.as_ref().and_then(|s| subgenres.iter().find(|g| &g.key == s)) {
-            Some(g) => g.albums.clone(),
-            None => base.to_vec(),
-        };
+        let active_group = view
+            .sub
+            .as_ref()
+            .and_then(|s| subgenres.iter().find(|g| &g.key == s))
+            .unwrap_or(base_group);
+        let in_sub_songs: &[usize] = &active_group.songs;
+
         let (cross_kind, secondary_kind) = match view.kind {
             GroupKind::Genre => (Filter::Decade, Filter::None),
-            GroupKind::Mood => (Filter::Decade, Filter::Genre),
+            GroupKind::Mood | GroupKind::Occasion | GroupKind::Christmas => (Filter::Decade, Filter::Genre),
             GroupKind::Decade => (Filter::Mood, Filter::Genre),
         };
-        let matches = |a: usize, kind: Filter, key: &str| match kind {
-            Filter::None => true,
-            Filter::Decade => decade_key(lib.albums[a].year).as_deref() == Some(key),
-            Filter::Mood => lib.albums[a].moods.iter().any(|m| norm(m) == key),
-            Filter::Genre => b.genre_of[a].as_deref() == Some(key),
+
+        let matches_song = |si: usize, kind: Filter, key: &str| {
+            let s = &lib.songs[si];
+            match kind {
+                Filter::None => true,
+                Filter::Decade => song_decade_key(s).as_deref() == Some(key),
+                Filter::Mood => s.moods.iter().any(|m| norm(m) == key),
+                Filter::Genre => b.song_genre_of.get(si).and_then(|g| g.as_deref()) == Some(key),
+                Filter::Energy => s.energy.as_deref().is_some_and(|e| norm(e) == key),
+                Filter::Familiarity => s.familiarity.as_deref().is_some_and(|f| norm(f) == key),
+            }
         };
-        let shown: Vec<usize> = in_sub
+
+        // Filter matching songs directly so Play/Shuffle ONLY queue matching songs.
+        let shown_songs: Vec<usize> = in_sub_songs
             .iter()
             .copied()
-            .filter(|&a| view.cross.as_deref().is_none_or(|k| matches(a, cross_kind, k)))
-            .filter(|&a| view.secondary.as_deref().is_none_or(|k| matches(a, secondary_kind, k)))
+            .filter(|&si| view.cross.as_deref().is_none_or(|k| matches_song(si, cross_kind, k)))
+            .filter(|&si| view.secondary.as_deref().is_none_or(|k| matches_song(si, secondary_kind, k)))
+            .filter(|&si| view.energy.as_deref().is_none_or(|k| matches_song(si, Filter::Energy, k)))
+            .filter(|&si| view.familiarity.as_deref().is_none_or(|k| matches_song(si, Filter::Familiarity, k)))
             .collect();
-        let songs: Vec<usize> = shown.iter().flat_map(|&a| lib.albums[a].songs.iter().copied()).collect();
 
-        let subtitle = format!("{} albums · {} songs", shown.len(), songs.len());
+        // Derive distinct albums owning the filtered songs (keeping album sort order).
+        let song_set: HashSet<usize> = shown_songs.iter().copied().collect();
+        let shown_albums: Vec<usize> = active_group
+            .albums
+            .iter()
+            .copied()
+            .filter(|&ai| lib.albums[ai].songs.iter().any(|si| song_set.contains(si)))
+            .collect();
+
+        let mut changed = false;
+        let subtitle = format!("{} songs · {} albums", shown_songs.len(), shown_albums.len());
         theme::page_header(ui, &name, &subtitle, |ui| {
-            // Right to left: Play, then Shuffle.
+            // Right to left: Play, Shuffle, then Albums | Songs toggle.
             if theme::button(ui, Some(Icon::Shuffle), "Shuffle", Kind::Secondary).clicked() {
-                self.actions.push(Action::Shuffle(songs.clone()));
+                self.actions.push(Action::Shuffle(shown_songs.clone()));
             }
             if theme::button(ui, Some(Icon::Play), "Play", Kind::Primary).clicked() {
-                self.actions.push(Action::Play(songs.clone(), 0));
+                self.actions.push(Action::Play(shown_songs.clone(), 0));
+            }
+            ui.add_space(6.0);
+            if ui.selectable_label(view.show_songs, "Songs").clicked() && !view.show_songs {
+                view.show_songs = true;
+                changed = true;
+            }
+            if ui.selectable_label(!view.show_songs, "Albums").clicked() && view.show_songs {
+                view.show_songs = false;
+                changed = true;
             }
         });
 
-        let mut changed = false;
         if !subgenres.is_empty() {
             theme::section_label(ui, "Subgenres");
             ui.horizontal_wrapped(|ui| {
-                if chip(ui, &format!("All ({})", base.len()), Tint::Plain, view.sub.is_none()).clicked() {
+                let all_n = if view.show_songs { base_group.songs.len() } else { base_group.albums.len() };
+                if chip(ui, &format!("All ({all_n})"), Tint::Plain, view.sub.is_none()).clicked() {
                     view.sub = None;
                     view.cross = None;
                     changed = true;
                 }
                 for s in subgenres {
                     let on = view.sub.as_deref() == Some(s.key.as_str());
-                    if chip(ui, &format!("{} ({})", s.name, s.albums.len()), Tint::Plain, on).clicked() {
+                    let n = if view.show_songs { s.songs.len() } else { s.albums.len() };
+                    if chip(ui, &format!("{} ({n})", s.name), Tint::Plain, on).clicked() {
                         view.sub = if on { None } else { Some(s.key.clone()) };
                         view.cross = None;
                         changed = true;
@@ -301,8 +433,10 @@ impl LibraryUi {
             });
             ui.add_space(4.0);
         }
+
+        // Cross-filter chips (Genre, Decade, Mood)
         for (kind, selected) in [(secondary_kind, &mut view.secondary), (cross_kind, &mut view.cross)] {
-            let options = filter_options(lib, &b, &in_sub, kind);
+            let options = song_filter_options(lib, &b, in_sub_songs, kind);
             if options.len() < 2 {
                 continue;
             }
@@ -318,17 +452,62 @@ impl LibraryUi {
             });
             ui.add_space(4.0);
         }
+
+        // v2 Energy & Familiarity quick filter chips (especially great for rediscovering Deep cuts!)
+        let energy_opts = song_filter_options(lib, &b, in_sub_songs, Filter::Energy);
+        let fam_opts = song_filter_options(lib, &b, in_sub_songs, Filter::Familiarity);
+        let has_energy = energy_opts.len() >= 2;
+        let has_fam = fam_opts.len() >= 2;
+        if has_energy || has_fam {
+            ui.horizontal_wrapped(|ui| {
+                if has_energy {
+                    for (key, label, n) in energy_opts {
+                        let on = view.energy.as_deref() == Some(key.as_str());
+                        if chip(ui, &format!("{label} energy ({n})"), Tint::Plain, on).clicked() {
+                            view.energy = if on { None } else { Some(key) };
+                            changed = true;
+                        }
+                    }
+                }
+                if has_fam {
+                    if has_energy {
+                        ui.add_space(6.0);
+                    }
+                    for (key, label, n) in fam_opts {
+                        let on = view.familiarity.as_deref() == Some(key.as_str());
+                        if chip(ui, &format!("{label} ({n})"), Tint::Occasion, on).clicked() {
+                            view.familiarity = if on { None } else { Some(key) };
+                            changed = true;
+                        }
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
+
         if changed {
             self.nav.replace_current(NavView::Group(view.clone()));
         }
         ui.add_space(6.0);
-        self.grid(ui, lib, &shown, &format!("group-{:?}-{}", view.kind, view.key));
+        if view.show_songs {
+            self.song_list(ui, lib, &shown_songs, &format!("group-songs-{:?}-{}", view.kind, view.key));
+        } else {
+            self.grid(ui, lib, &shown_albums, &format!("group-{:?}-{}", view.kind, view.key));
+        }
     }
 
-    /// Tappable genre, mood and decade chips for an album (its page, and Details).
+    /// Tappable genre, mood, occasion and decade chips for an album (its page, and Details).
     pub(super) fn tag_chips(&mut self, ui: &mut egui::Ui, lib: &Arc<Library>, a: usize) {
         let album = &lib.albums[a];
-        if album.genres.is_empty() && album.moods.is_empty() && album.year.is_none() {
+        let mut occasions: Vec<String> = Vec::new();
+        for &si in &album.songs {
+            for o in &lib.songs[si].occasions {
+                if !occasions.iter().any(|x| x.eq_ignore_ascii_case(o)) {
+                    occasions.push(o.clone());
+                }
+            }
+        }
+        if album.genres.is_empty() && album.moods.is_empty() && occasions.is_empty() && album.year.is_none() {
             return;
         }
         let genres = album.genres.clone();
@@ -347,6 +526,11 @@ impl LibraryUi {
                     self.actions.push(Action::OpenGroup(GroupView::new(GroupKind::Mood, norm(m))));
                 }
             }
+            for o in occasions.iter().take(6) {
+                if chip(ui, o, Tint::Occasion, false).clicked() {
+                    self.actions.push(Action::OpenGroup(GroupView::new(GroupKind::Occasion, norm(o))));
+                }
+            }
             if let Some(d) = &decade
                 && chip(ui, &format!("{d}s"), Tint::Plain, false).clicked()
             {
@@ -355,11 +539,13 @@ impl LibraryUi {
         });
     }
 
-    /// Search's first rows: moods, genres (and subgenres), decades that match.
+    /// Search's first rows: moods, occasions, genres (and subgenres), Christmas and decades that match.
     /// Returns how many it showed.
     pub(super) fn search_chips(&mut self, ui: &mut egui::Ui, lib: &Arc<Library>, hit: &dyn Fn(&str) -> bool) -> usize {
         let b = self.browse(lib);
         let moods: Vec<&Group> = b.moods.iter().filter(|m| hit(&m.key)).collect();
+        let occasions: Vec<&Group> = b.occasions.iter().filter(|o| hit(&o.key)).collect();
+        let xmas_hit = b.christmas.as_ref().is_some_and(|x| hit(&x.key));
         let mut genres: Vec<(String, GroupView)> = Vec::new();
         for g in &b.genres {
             if hit(&g.group.key) {
@@ -371,7 +557,7 @@ impl LibraryUi {
         }
         genres.dedup_by(|x, y| x.0 == y.0);
         let decades: Vec<&Group> = b.decades.iter().filter(|d| hit(&norm(&d.name)) || hit(&format!("{}s", &d.key[2..]))).collect();
-        let total = moods.len() + genres.len() + decades.len();
+        let total = moods.len() + occasions.len() + genres.len() + decades.len() + usize::from(xmas_hit);
         if total == 0 {
             return 0;
         }
@@ -380,6 +566,14 @@ impl LibraryUi {
                 if chip(ui, &m.name, Tint::Mood, false).clicked() {
                     self.actions.push(Action::OpenGroup(GroupView::new(GroupKind::Mood, m.key.clone())));
                 }
+            }
+            for o in occasions {
+                if chip(ui, &o.name, Tint::Occasion, false).clicked() {
+                    self.actions.push(Action::OpenGroup(GroupView::new(GroupKind::Occasion, o.key.clone())));
+                }
+            }
+            if xmas_hit && chip(ui, "Christmas", Tint::Plain, false).clicked() {
+                self.actions.push(Action::OpenGroup(GroupView::new(GroupKind::Christmas, "christmas")));
             }
             for (name, v) in genres {
                 if chip(ui, &name, Tint::Plain, false).clicked() {
@@ -403,41 +597,65 @@ enum Filter {
     Decade,
     Mood,
     Genre,
+    Energy,
+    Familiarity,
 }
 
-/// (key, label, albums) for a chip row over `albums`.
-fn filter_options(lib: &Library, b: &Browse, albums: &[usize], kind: Filter) -> Vec<(String, String, usize)> {
-    let mut counts: Vec<(String, String, usize)> = Vec::new();
-    let mut add = |key: String, label: String| match counts.iter_mut().find(|c| c.0 == key) {
-        Some(c) => c.2 += 1,
-        None => counts.push((key, label, 1)),
+/// (key, label, song count) for a chip row over `songs`.
+fn song_filter_options(lib: &Library, b: &Browse, songs: &[usize], kind: Filter) -> Vec<(String, String, usize)> {
+    let mut counts: HashMap<String, (String, usize)> = HashMap::new();
+    let mut add = |key: String, label: String| {
+        let e = counts.entry(key).or_insert_with(|| (label, 0));
+        e.1 += 1;
     };
-    for &a in albums {
+    for &si in songs {
+        let s = &lib.songs[si];
         match kind {
             Filter::None => {}
             Filter::Decade => {
-                if let Some(d) = decade_key(lib.albums[a].year) {
+                if let Some(d) = song_decade_key(s) {
                     add(d.clone(), format!("{d}s"));
                 }
             }
             Filter::Mood => {
-                for m in &lib.albums[a].moods {
-                    let name = b.mood(&norm(m)).map(|g| g.name.clone()).unwrap_or_else(|| m.clone());
-                    add(norm(m), name);
+                for m in &s.moods {
+                    let k = norm(m);
+                    let name = b.mood(&k).map(|g| g.name.clone()).unwrap_or_else(|| m.clone());
+                    add(k, name);
                 }
             }
             Filter::Genre => {
-                if let Some(g) = b.genre_of[a].as_ref() {
-                    add(g.clone(), b.genre(g).map(|x| x.group.name.clone()).unwrap_or_else(|| g.clone()));
+                if let Some(g) = b.song_genre_of.get(si).and_then(|x| x.as_ref()) {
+                    let name = b.genre(g).map(|x| x.group.name.clone()).unwrap_or_else(|| g.clone());
+                    add(g.clone(), name);
+                }
+            }
+            Filter::Energy => {
+                if let Some(e) = &s.energy {
+                    add(norm(e), e.clone());
+                }
+            }
+            Filter::Familiarity => {
+                if let Some(f) = &s.familiarity {
+                    add(norm(f), f.clone());
                 }
             }
         }
     }
+    let mut out: Vec<(String, String, usize)> = counts.into_iter().map(|(k, (l, n))| (k, l, n)).collect();
     match kind {
-        Filter::Decade => counts.sort_by(|x, y| x.0.cmp(&y.0)),
-        _ => counts.sort_by(|x, y| y.2.cmp(&x.2).then_with(|| x.1.cmp(&y.1))),
+        Filter::Decade => out.sort_by(|x, y| x.0.cmp(&y.0)),
+        Filter::Energy => {
+            let ord = |k: &str| match k { "low" => 0, "medium" => 1, "high" => 2, _ => 3 };
+            out.sort_by_key(|x| ord(&x.0));
+        }
+        Filter::Familiarity => {
+            let ord = |k: &str| match k { "hit" => 0, "album cut" => 1, "deep cut" => 2, _ => 3 };
+            out.sort_by_key(|x| ord(&x.0));
+        }
+        _ => out.sort_by(|x, y| y.2.cmp(&x.2).then_with(|| x.1.cmp(&y.1))),
     }
-    counts
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -445,20 +663,29 @@ enum Tint {
     Plain,
     /// Moods are tinted, as on the phone.
     Mood,
+    /// Occasions and familiarity chips use a complementary Prism hue.
+    Occasion,
 }
 
 /// A small rounded pill; `on` = chosen filter.
 fn chip(ui: &mut egui::Ui, text: &str, tint: Tint, on: bool) -> egui::Response {
     let p = theme::pal(ui);
-    let accent = if tint == Tint::Mood { theme::prism_at(0.75) } else { theme::ACCENT };
+    let accent = match tint {
+        Tint::Mood => theme::prism_at(0.75),
+        Tint::Occasion => theme::prism_at(0.45),
+        Tint::Plain => theme::ACCENT,
+    };
     let (fill, stroke, color) = if on {
         (accent.gamma_multiply(0.35), accent, p.text)
-    } else if tint == Tint::Mood {
+    } else if tint != Tint::Plain {
         (accent.gamma_multiply(0.14), accent.gamma_multiply(0.45), p.text)
     } else {
         (p.card, p.line, p.dim)
     };
-    let button = egui::Button::new(RichText::new(text).size(13.0).color(color)).fill(fill).stroke(egui::Stroke::new(1.0, stroke)).corner_radius(12.0);
+    let button = egui::Button::new(RichText::new(text).size(13.0).color(color))
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, stroke))
+        .corner_radius(12.0);
     let r = ui.add(button);
     if r.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
