@@ -1148,9 +1148,6 @@ impl App {
             self.handle_welcome_event(ev, ctx);
         }
         self.invites.show(ctx, &self.settings, &self.prefs);
-        for line in self.phone.poll(&self.settings, &mut self.prefs, ctx) {
-            self.log(line);
-        }
         for line in self.settings_page.poll(&self.settings, &mut self.prefs, ctx) {
             self.log(line);
         }
@@ -1336,14 +1333,14 @@ impl App {
         if self.tab == Tab::Settings {
             egui::CentralPanel::default().frame(page).show(ui, |ui| {
                 theme::page_header(ui, "Settings", "This computer and the music server", |_| {});
-                self.settings_page.ui(ui, &self.settings, &mut self.prefs, &mut self.phone);
+                self.settings_page.ui(ui, &self.settings, &mut self.prefs);
             });
             self.choice_window(ctx);
             return;
         }
         if self.tab == Tab::Phone {
             egui::CentralPanel::default().frame(page).show(ui, |ui| {
-                theme::page_header(ui, "Phone", "Pick the albums to keep on the phone, then sync", |_| {});
+                theme::page_header(ui, "Phone", "Pick the albums and playlists to keep on your devices", |_| {});
                 self.phone.ui(ui, &self.settings, &mut self.prefs);
             });
             self.choice_window(ctx);

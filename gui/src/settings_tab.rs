@@ -9,7 +9,6 @@ use localbeat_core::join::Role;
 use localbeat_core::subsonic::Subsonic;
 use localbeat_core::tunnel::{EndpointKind, LinkState};
 
-use crate::phone_tab::PhoneTab;
 use crate::theme;
 
 type Answer<T> = Result<T, String>;
@@ -25,7 +24,6 @@ enum Msg {
 /// Optional tools installed on this computer (checked in the background).
 #[derive(Clone)]
 struct Checks {
-    adb: Answer<String>,
     rsync: Answer<String>,
     ssh_keygen: Answer<()>,
 }
@@ -79,7 +77,6 @@ fn run_checks() -> Checks {
         Err(_) => Err("OpenSSH (ssh-keygen) isn't installed".into()),
     };
     Checks {
-        adb: localbeat_platform::phone::adb_version(),
         rsync,
         ssh_keygen,
     }
@@ -120,7 +117,6 @@ fn install(what: &'static str) -> Answer<String> {
     #[cfg(windows)]
     {
         match what {
-            "adb" => winget("Google.PlatformTools"),
             "rsync" => msys_rsync(),
             _ => Err(format!("nothing to install for {what}")),
         }
@@ -226,7 +222,7 @@ impl SettingsTab {
         log
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, s: &Settings, prefs: &mut Prefs, phone: &mut PhoneTab) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, s: &Settings, prefs: &mut Prefs) {
         let ctx = ui.ctx().clone();
         if self.checks.is_none() {
             self.refresh_checks(&ctx);
@@ -237,11 +233,11 @@ impl SettingsTab {
             self.folders_card(ui, s, prefs);
             ui.add_space(12.0);
             self.ai_card(ui, s, prefs);
-            ui.add_space(12.0);
-            self.phone_card(ui, phone);
             if prefs.is_admin() {
-                ui.add_space(12.0);
-                self.needs_card(ui, prefs);
+                if !prefs.server.is_local_loopback() {
+                    ui.add_space(12.0);
+                    self.needs_card(ui, prefs);
+                }
                 ui.add_space(12.0);
                 self.drives_card(ui, s);
             }
@@ -509,25 +505,6 @@ impl SettingsTab {
         });
     }
 
-    fn phone_card(&mut self, ui: &mut egui::Ui, phone: &mut PhoneTab) {
-        let p = theme::pal(ui);
-        theme::card(ui).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Phone").font(theme::medium(16.0)).color(p.text));
-            match self.checks.as_ref().map(|c| &c.adb) {
-                Some(Ok(v)) => ui.small(format!("adb found ({v}): sync over USB, or Wi-Fi after pairing once.")),
-                Some(Err(_)) => ui.small("adb isn't installed: needed only for USB/Wi-Fi file sync."),
-                None => ui.small("…"),
-            };
-            phone.wireless_ui(ui);
-            let (status, error) = phone.status();
-            ui.small(status);
-            if let Some(e) = error {
-                ui.colored_label(theme::ERR, e);
-            }
-        });
-    }
-
     fn needs_card(&mut self, ui: &mut egui::Ui, prefs: &Prefs) {
         let ctx = ui.ctx().clone();
         let p = theme::pal(ui);
@@ -543,9 +520,7 @@ impl SettingsTab {
             });
             let Some(c) = self.checks.clone() else { return };
             let linux = |pkg: &str| format!("Fedora: sudo dnf install {pkg}   Ubuntu: sudo apt install {pkg}");
-            let mut rows: Vec<(&'static str, &str, bool, String)> = vec![
-                ("adb", "adb: optional USB/Wi-Fi phone sync", c.adb.is_ok(), if cfg!(windows) { String::new() } else { linux("android-tools") }),
-            ];
+            let mut rows: Vec<(&'static str, &str, bool, String)> = Vec::new();
             if !prefs.server.is_local_loopback() {
                 rows.push(("rsync", "rsync: sending rips to a remote server", c.rsync.is_ok(), c.rsync.clone().err().unwrap_or_default()));
                 rows.push(("ssh", "OpenSSH: the key that sends rips", c.ssh_keygen.is_ok(), if cfg!(windows) { "Settings > System > Optional features > OpenSSH Client".into() } else { linux("openssh-clients") }));

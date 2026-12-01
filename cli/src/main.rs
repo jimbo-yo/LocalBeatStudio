@@ -7,7 +7,6 @@ mod play_cmd;
 mod drive_cmds;
 mod rip_cmd;
 mod enrich_cmd;
-mod sync_cmd;
 mod superseded_cmd;
 mod server_cmd;
 mod join_cmd;
@@ -118,30 +117,6 @@ enum Command {
         drive: Option<String>,
         #[command(subcommand)]
         action: Option<OffsetAction>,
-    },
-    /// Make Opus phone copies of new or changed FLACs (like flac2phone.sh)
-    /// Make the phone's music folder hold the chosen albums (as Opus, made from
-    /// the FLAC and Miscellaneous libraries). Starts from what's there now.
-    Sync {
-        /// The phone over USB (adb, USB debugging on)
-        #[arg(long)]
-        usb: bool,
-        /// The phone over Wi-Fi (KDE Connect on Linux; adb wireless debugging
-        /// on Windows, paired once with `localbeat pair`)
-        #[arg(long)]
-        wifi: bool,
-        /// A folder standing in for the phone's music folder (testing)
-        #[arg(long)]
-        to: Option<std::path::PathBuf>,
-        /// Also put on albums whose folder name contains this (repeatable)
-        #[arg(long)]
-        add: Vec<String>,
-        /// Take off albums whose folder name contains this (repeatable)
-        #[arg(long)]
-        remove: Vec<String>,
-        /// Only show what would happen
-        #[arg(long)]
-        dry_run: bool,
     },
     /// Find tags and cover art on MusicBrainz for Miscellaneous albums (old
     /// .m4a/.mp3): sure matches are written into the files, the rest listed
@@ -333,9 +308,6 @@ fn main() -> ExitCode {
         }
         Command::Offset { drive, action } => {
             rip_cmd::offset(drive.as_deref(), action.map(|OffsetAction::Set { value }| value))
-        }
-        Command::Sync { usb, wifi, to, add, remove, dry_run } => {
-            sync_cmd::sync(sync_cmd::SyncArgs { to, usb, wifi, add, remove, dry_run })
         }
         Command::Enrich { patterns, dry_run, limit, retry, undo, sound, acoustid_key } => {
             enrich_cmd::enrich(enrich_cmd::EnrichArgs { patterns, dry_run, limit, retry, undo, sound, acoustid_key })

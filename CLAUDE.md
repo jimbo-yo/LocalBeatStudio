@@ -59,13 +59,12 @@ Cargo workspace at the repo root (edition 2024):
   Symphonia), Opus copies (`phone_copy.rs`), phone sync plan (`phone_sync.rs`),
   library scan (`library.rs`), tag enrichment (`enrich.rs`, `enrich_review.rs`,
   `acoustid.rs`), prefs/offsets/server settings (`config.rs`), server outbox
-  (`outbox.rs`), joining the server (`join.rs`: protocol, WireGuard keys), Subsonic client (`subsonic.rs`, playlists included),
+  (`outbox.rs`), joining the server (`join.rs`: protocol, WireGuard keys), Subsonic client (`subsonic.rs`, playlists & per-device `localbeatKept` included),
   matching "Artist - Title" lists to library songs (`song_match.rs`), the server's albums in the
   library + song cache (`server_library.rs`), naming, locks, HTTP (1
   req/s, 503 retries)
 - `platform/` (`localbeat-platform`): CD drives (`drive.rs`, `linux.rs`,
-  `windows.rs`; reads via cd-da-reader), phone transports (`phone.rs`: adb,
-  KDE Connect mount, folder), phone notifications (`phone_notify.rs`), the WireGuard tunnel (`tunnel.rs`)
+  `windows.rs`; reads via cd-da-reader), phone control over adb (`phone.rs`: `control_call`, `adb_pair`, `adb_connect`), phone notifications (`phone_notify.rs`), the WireGuard tunnel (`tunnel.rs`)
 - `engine/` (`localbeat-engine`): the rip session (rip_loop per drive,
   `Event`s, `Frontend` trait), notifications summary, sending the outbox to
   the server (`push.rs`: rsync over SSH, scan, catalogue check), joining the server (`join.rs`),
@@ -75,7 +74,7 @@ Cargo workspace at the repo root (edition 2024):
 - `player/` (`localbeat-player`): playback engine, no UI (Symphonia → cpal,
   gapless, exact seek)
 - `cli/` (`localbeat`): `rip [--loop]`, `check`, `drives`, `toc`,
-  `read-track`, `identify`, `offset`, `sync`, `phone`, `enrich`,
+  `read-track`, `identify`, `offset`, `phone`, `enrich`,
   `fingerprint`, `superseded`, `repair`, `ctdb`, `library`, `play`, `notify`,
   `eject`, `server [set|off|check|trust]`, `outbox [add]`, `push`, `join`, `pair`,
   `playlist [list|show|new|add|remove|move|rename|share|delete|users]`,
@@ -249,15 +248,13 @@ ID_SERIAL_SHORT as fallback.
 
 ## Phone
 
-- Pixel 9. USB via adb (`/sdcard/Music`) or Wi-Fi via KDE Connect's sftp
-  mount (shared storage `Music`; free space unknown there, estimated from the
-  last adb reading). Don't run GSConnect alongside KDE Connect. If adb lists
-  only the wireless (`_adb-tls-connect`) device: `adb kill-server`
-- Sync = make the phone match the ticked albums. Record
-  `Music/.ripshelf-sync.json` (album folder → source + file fingerprints).
-  Removals first; every operation is idempotent, so a sleeping phone is
-  waited out (reconnect every 5 s, up to 10 min). KDE Connect battery usage
-  should be Unrestricted on the phone
+- **Kept albums & playlists (ADR-0002)**: Phone Sync (`localbeat sync` /
+  `/sdcard/Music/.ripshelf-sync.json`) is retired. The Phone tab
+  (`gui/src/phone_tab.rs`) manages per-device Kept albums and playlists through
+  LocalBeatServer's `localbeatKept` OpenSubsonic extension, showing device
+  storage and download progress reported by the phone.
+- Live phone playback control (`localbeat player …` and MCP) still uses adb
+  (`platform/src/phone.rs::control_call`).
 - Rip notifications go to the phone through `kdeconnect-cli --ping-msg`
 
 ## Docs
