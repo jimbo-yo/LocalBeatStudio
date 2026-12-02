@@ -1185,6 +1185,9 @@ impl App {
         for line in self.repairs.poll(&settings, ctx) {
             self.log(line);
         }
+        if std::mem::take(&mut self.repairs.rescan_wanted) {
+            self.library.rescan(ctx);
+        }
         self.server.poll(&settings);
         for line in self.library.poll(ctx) {
             self.log(line);

@@ -616,6 +616,7 @@ pub fn song_details(path: &Path) -> Vec<(String, String)> {
     add("Release country", free("RELEASECOUNTRY"));
     add("ISRC", get(ItemKey::Isrc));
     add("AccurateRip", free("ACCURATERIP"));
+    add("Unverified", free("LOCALBEAT_UNVERIFIED"));
     add("CUETools repair", free("CTDBREPAIR"));
     add("MusicBrainz release", get(ItemKey::MusicBrainzReleaseId));
     add("MusicBrainz recording", get(ItemKey::MusicBrainzRecordingId));
