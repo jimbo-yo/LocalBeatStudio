@@ -117,8 +117,18 @@ pub fn bold(size: f32) -> FontId {
 /// Loads the system's UI font in three weights (Noto Sans on Fedora/Ubuntu,
 /// Segoe UI on Windows); egui's built-in font stays as the fallback for
 /// symbols and anything missing.
+/// Figtree, bundled (as in the phone app), in the three weights the app uses:
+/// static instances of the phone's variable font (assets/fonts, SIL OFL).
+const FIGTREE: [(&str, &[u8]); 3] = [
+    ("regular", include_bytes!("../assets/fonts/Figtree-Regular.ttf")),
+    ("medium", include_bytes!("../assets/fonts/Figtree-SemiBold.ttf")),
+    ("bold", include_bytes!("../assets/fonts/Figtree-Bold.ttf")),
+];
+
 fn load_fonts(ctx: &egui::Context) {
-    let candidates: [(&str, &[&str]); 3] = [
+    // System fonts after Figtree, for the scripts Figtree lacks (Greek,
+    // Cyrillic, CJK… in tags).
+    let system: [(&str, &[&str]); 3] = [
         (
             "regular",
             &[
@@ -146,19 +156,22 @@ fn load_fonts(ctx: &egui::Context) {
     ];
     let mut fonts = egui::FontDefinitions::default();
     let fallback: Vec<String> = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let mut loaded = std::collections::HashMap::new();
-    for (name, paths) in candidates {
+    for (name, bytes) in FIGTREE {
+        fonts.font_data.insert(format!("figtree-{name}"), std::sync::Arc::new(egui::FontData::from_static(bytes)));
+    }
+    let mut loaded = std::collections::HashSet::new();
+    for (name, paths) in system {
         if let Some(bytes) = paths.iter().find_map(|p| std::fs::read(p).ok()) {
-            fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-            loaded.insert(name, true);
+            fonts.font_data.insert(format!("system-{name}"), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+            loaded.insert(name);
         }
     }
-    let family = |first: &str| -> Vec<String> {
-        let mut v = Vec::new();
-        if loaded.contains_key(first) {
-            v.push(first.to_string());
-        } else if loaded.contains_key("regular") {
-            v.push("regular".to_string());
+    let family = |weight: &str| -> Vec<String> {
+        let mut v = vec![format!("figtree-{weight}")];
+        if loaded.contains(weight) {
+            v.push(format!("system-{weight}"));
+        } else if loaded.contains("regular") {
+            v.push("system-regular".to_string());
         }
         v.extend(fallback.iter().cloned());
         v
