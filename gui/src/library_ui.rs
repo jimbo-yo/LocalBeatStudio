@@ -1493,9 +1493,9 @@ impl LibraryUi {
         let btn = Rect::from_center_size(cover_rect.right_bottom() - vec2(28.0, 28.0), Vec2::splat(40.0));
         let btn_resp = ui.interact(btn, ui.scope_id().with(("tile-play", a)), Sense::click());
         if hovered || btn_resp.hovered() || playing_here {
-            theme::prism_rect(ui.painter(), btn, 20.0, if btn_resp.hovered() { 1.0 } else { 0.92 });
+            theme::brass_rect(ui.painter(), btn, 20.0, if btn_resp.hovered() { 1.0 } else { 0.92 });
             let playing = playing_here && self.last.state == State::Playing;
-            theme::paint_icon(ui.painter(), btn.shrink(11.0), if playing { Icon::Pause } else { Icon::Play }, Color32::WHITE);
+            theme::paint_icon(ui.painter(), btn.shrink(11.0), if playing { Icon::Pause } else { Icon::Play }, theme::ON_BRASS);
         }
         let title = theme::one_line(ui, &album.title, theme::medium(14.0), p.text, size);
         let sub_text = match album.year {
@@ -1624,12 +1624,12 @@ impl LibraryUi {
                         theme::badge(ui, "On the music server", theme::ACCENT).on_hover_text("Not on this computer: played from the music server");
                     }
                     if let Some(f) = format_label(&songs) {
-                        theme::badge(ui, &f, if songs.iter().all(|s| s.lossless()) { theme::prism_at(0.1) } else { p.dim });
+                        theme::badge(ui, &f, if songs.iter().all(|s| s.lossless()) { theme::SAGE } else { p.dim });
                     }
                 });
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(&album.title).font(theme::bold(34.0)).color(p.text));
-                let artist = ui.add(egui::Label::new(egui::RichText::new(&album.artist).font(theme::medium(19.0)).color(theme::prism_at(0.3))).sense(Sense::click()));
+                let artist = ui.add(egui::Label::new(egui::RichText::new(&album.artist).font(theme::medium(19.0)).color(theme::link(ui))).sense(Sense::click()));
                 if artist.clicked() && let Some(i) = lib.artists.iter().position(|x| x.albums.contains(&a)) {
                     self.actions.push(Action::OpenArtist(i));
                 }
@@ -1925,7 +1925,7 @@ impl LibraryUi {
                     Some(b) => format!("{} {}/{}", f.codec, b, khz(f.sample_rate)),
                     None => format!("{} {}", f.codec, khz(f.sample_rate)),
                 };
-                theme::badge(ui, &text, if f.lossless { theme::prism_at(0.1) } else { p.dim })
+                theme::badge(ui, &text, if f.lossless { theme::SAGE } else { p.dim })
                     .on_hover_text(if f.lossless { "Lossless: exactly what's on the CD" } else { "Lossy (compressed) file" });
             }
         });
@@ -1946,9 +1946,9 @@ impl LibraryUi {
                     self.player.prev();
                 }
                 let (rect, resp) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::click());
-                theme::prism_rect(ui.painter(), rect, 23.0, if resp.hovered() { 1.0 } else { 0.9 });
+                theme::brass_rect(ui.painter(), rect, 23.0, if resp.hovered() { 1.0 } else { 0.9 });
                 let icon = if s.state == State::Playing { Icon::Pause } else { Icon::Play };
-                theme::paint_icon(ui.painter(), rect.shrink(14.0), icon, Color32::WHITE);
+                theme::paint_icon(ui.painter(), rect.shrink(14.0), icon, theme::ON_BRASS);
                 if resp.clicked() {
                     if s.queue_len == 0 {
                         // Nothing queued: play the album on screen, else everything.
@@ -2052,7 +2052,7 @@ impl LibraryUi {
             let w = cover;
             ui.label(theme::one_line(ui, &x.title, theme::bold(26.0), p.text, w));
             let artist = if x.artist.is_empty() { x.album_artist.clone() } else { x.artist.clone() };
-            let ar = ui.add(egui::Label::new(theme::one_line(ui, &artist, theme::medium(17.0), theme::prism_at(0.3), w)).sense(Sense::click()));
+            let ar = ui.add(egui::Label::new(theme::one_line(ui, &artist, theme::medium(17.0), theme::link(ui), w)).sense(Sense::click()));
             if ar.clicked() && let Some(i) = album.and_then(|a| lib.artists.iter().position(|ar| ar.albums.contains(&a))) {
                 self.actions.push(Action::OpenArtist(i));
             }
@@ -2078,7 +2078,7 @@ impl LibraryUi {
                         Some(b) => format!("{} {}/{}", f.codec, b, khz(f.sample_rate)),
                         None => format!("{} {}", f.codec, khz(f.sample_rate)),
                     };
-                    theme::badge(ui, &text, if f.lossless { theme::prism_at(0.1) } else { p.dim });
+                    theme::badge(ui, &text, if f.lossless { theme::SAGE } else { p.dim });
                 }
                 if is_cd_rip(&x) {
                     theme::badge(ui, "CD rip", theme::OK).on_hover_text("Ripped and verified with LocalBeat Studio");
@@ -2111,9 +2111,9 @@ impl LibraryUi {
                     self.player.prev();
                 }
                 let (rect, resp) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::click());
-                theme::prism_rect(ui.painter(), rect, 32.0, if resp.hovered() { 1.0 } else { 0.9 });
+                theme::brass_rect(ui.painter(), rect, 32.0, if resp.hovered() { 1.0 } else { 0.9 });
                 let icon = if s.state == State::Playing { Icon::Pause } else { Icon::Play };
-                theme::paint_icon(ui.painter(), rect.shrink(20.0), icon, Color32::WHITE);
+                theme::paint_icon(ui.painter(), rect.shrink(20.0), icon, theme::ON_BRASS);
                 if resp.clicked() {
                     self.player.toggle();
                 }
@@ -2154,7 +2154,7 @@ impl LibraryUi {
                     let r = ui.add(egui::Label::new(text).sense(Sense::click()));
                     if on {
                         let y = r.rect.bottom() + 3.0;
-                        theme::prism_rect(ui.painter(), Rect::from_min_max(pos2(r.rect.left(), y), pos2(r.rect.right(), y + 3.0)), 1.5, 1.0);
+                        theme::brass_rect(ui.painter(), Rect::from_min_max(pos2(r.rect.left(), y), pos2(r.rect.right(), y + 3.0)), 1.5, 1.0);
                     }
                     if r.clicked() {
                         self.now_tab = tab;
@@ -2393,7 +2393,7 @@ impl LibraryUi {
                     let to = rows.iter().filter(|(i, r)| *i > cur && pos.y > r.center().y).map(|(i, _)| *i).max().map_or(cur + 1, |i| i + 1);
                     let y = rows.iter().find(|(i, _)| *i == to).map_or_else(|| rows.last().map_or(0.0, |(_, r)| r.bottom()), |(_, r)| r.top());
                     let x = rows.first().map_or(ui.max_rect().x_range(), |(_, r)| r.x_range());
-                    ui.painter().hline(x, y, egui::Stroke::new(2.0, theme::prism_at(0.3)));
+                    ui.painter().hline(x, y, egui::Stroke::new(2.0, theme::brass(ui)));
                     if ui.input(|i| i.pointer.any_released()) {
                         moved = Some((from, to));
                         self.queue_drag = None;
@@ -2456,7 +2456,7 @@ impl LibraryUi {
 
     /// Marks the shuffle and repeat buttons: a dot when on, "1" for repeat one.
     fn mode_marks(&self, ui: &egui::Ui, shuffle: &egui::Response, repeat: &egui::Response, r: f32) {
-        let c = theme::prism_at(0.3);
+        let c = theme::brass(ui);
         if self.shuffle {
             ui.painter().circle_filled(shuffle.rect.center_bottom() + vec2(0.0, -2.0), r, c);
         }
@@ -2572,7 +2572,7 @@ fn song_row(ui: &mut egui::Ui, s: &Song, number: usize, show_artist: bool, is_no
     let right_w = 150.0;
     let avail = rect.width() - 46.0 - right_w;
     let (title_w, rest_w) = if album.is_some() { (avail * 0.42, avail * 0.58) } else { (avail * 0.6, avail * 0.4) };
-    let title_color = if s.drm { p.faint } else if is_now { theme::prism_at(0.3) } else { p.text };
+    let title_color = if s.drm { p.faint } else if is_now { theme::brass(ui) } else { p.text };
     let t = theme::one_line(ui, &s.title, if is_now { theme::medium(14.5) } else { egui::FontId::proportional(14.5) }, title_color, title_w - 12.0);
     let mut truncated = t.elided;
     ui.painter().galley(pos2(text_left, y - t.size().y / 2.0), t, title_color);
@@ -2595,7 +2595,7 @@ fn song_row(ui: &mut egui::Ui, s: &Song, number: usize, show_artist: bool, is_no
     if s.drm {
         theme::paint_icon(ui.painter(), Rect::from_center_size(pos2(rect.right() - 80.0, y), Vec2::splat(13.0)), Icon::Lock, theme::WARN);
     } else if album.is_some() {
-        ui.painter().text(pos2(rect.right() - 70.0, y), egui::Align2::RIGHT_CENTER, &s.codec, theme::medium(11.0), if s.lossless() { theme::prism_at(0.1) } else { p.faint });
+        ui.painter().text(pos2(rect.right() - 70.0, y), egui::Align2::RIGHT_CENTER, &s.codec, theme::medium(11.0), if s.lossless() { theme::SAGE } else { p.faint });
     }
     let mut out = None;
     if (resp.clicked() || resp.double_clicked()) && !s.drm {

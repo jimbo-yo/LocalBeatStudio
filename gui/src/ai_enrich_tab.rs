@@ -1009,7 +1009,7 @@ impl AiEnrichTab {
                             ui.label(RichText::new("Moods:").color(p.dim));
                             let mut remove_mood = None;
                             for (i, m) in prop.moods.iter().enumerate() {
-                                if chip(ui, m, theme::prism_at(0.15)) {
+                                if chip(ui, m, theme::SAGE) {
                                     remove_mood = Some(i);
                                 }
                             }
@@ -1099,7 +1099,7 @@ impl AiEnrichTab {
                                 ui.label(RichText::new("Moods:").small().color(p.dim));
                                 let mut rm_m = None;
                                 for (i, m) in sp.moods.iter().enumerate() {
-                                    if chip(ui, m, theme::prism_at(0.15)) {
+                                    if chip(ui, m, theme::SAGE) {
                                         rm_m = Some(i);
                                     }
                                 }
@@ -1131,7 +1131,7 @@ impl AiEnrichTab {
                                 ui.label(RichText::new("Occasions:").small().color(p.dim));
                                 let mut rm_o = None;
                                 for (i, o) in sp.occasions.iter().enumerate() {
-                                    if chip(ui, o, theme::prism_at(0.55)) {
+                                    if chip(ui, o, theme::CLAY) {
                                         rm_o = Some(i);
                                     }
                                 }

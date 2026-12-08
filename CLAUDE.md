@@ -89,8 +89,8 @@ Cargo workspace at the repo root (edition 2024):
   `server_status.rs`: the server's fastfetch, disks, library sizes, via
   `Subsonic::server_status`, LocalBeatServer's `getServerStatus`). Rip/Server/Review/Repairs
   and the rip watcher only on an admin computer (`Prefs::role`,
-  docs/joining.md); MPRIS (`media_keys.rs`); design system "Prism" in
-  `theme.rs` (`docs/ui-redesign.md`)
+  docs/joining.md); MPRIS (`media_keys.rs`); design system "Listening Room" in
+  `theme.rs` (shared with the phone app; replaced "Prism" on 2026-12-08)
 - `tools/`: `install-linux.sh`, `install-windows.ps1`, `cmake-libdir-lib` (Fedora build fix),
   `import-tunnel.py NAME` (a laptop's WireGuard tunnel to the server +
   Studio's login, step 3), `import-tunnel.ps1 [NAME] [-Admin]` (Windows:
@@ -260,7 +260,8 @@ ID_SERIAL_SHORT as fallback.
 ## Docs
 
 - `docs/rust-app-design.md`: original design (2026-11-07)
-- `docs/ui-redesign.md`: "Prism" design language and the redesign chunks
+- `docs/ui-redesign.md`: the redesign chunks and the original "Prism" design
+  language (colours superseded by "Listening Room", 2026-12-08)
 - `docs/ctdb-repair.md`: CUETools DB protocol, layout, repair algorithm
 - `docs/server-library.md`: the server as the one library (in progress)
 - `docs/joining.md`: joining the server from Studio's Settings page (request

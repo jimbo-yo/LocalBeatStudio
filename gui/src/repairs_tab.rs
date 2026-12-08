@@ -180,7 +180,7 @@ impl RepairsTab {
                         ui.add_space(8.0);
                         ui.vertical(|ui| {
                             ui.label(RichText::new(format!("{}{}", d.title, d.disc_suffix)).font(theme::bold(18.0)).color(p.text));
-                            ui.label(RichText::new(&d.artist).color(theme::prism_at(0.3)));
+                            ui.label(RichText::new(&d.artist).color(theme::link(ui)));
                             ui.add_space(4.0);
                             if d.missing.is_empty() {
                                 if d.unverified_in_album.is_empty() {

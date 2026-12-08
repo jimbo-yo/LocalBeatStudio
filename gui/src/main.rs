@@ -534,17 +534,19 @@ impl App {
 
     /// The left navigation: wordmark, devices, tools, log.
     fn sidebar(&mut self, ui: &mut egui::Ui) {
-        let p = theme::pal(ui);
-        let frame = egui::Frame::new().fill(p.base).inner_margin(egui::Margin { left: 14, right: 14, top: 20, bottom: 14 });
+        // Felt in both modes, drawn with the dark style so its text stays light.
+        let frame = egui::Frame::new().fill(theme::FELT).inner_margin(egui::Margin { left: 14, right: 14, top: 20, bottom: 14 });
         egui::Panel::left("nav").resizable(false).exact_size(236.0).frame(frame).show_separator_line(false).show(ui, |ui| {
+            ui.set_style(ui.ctx().style_of(egui::Theme::Dark));
+            let p = theme::pal(ui);
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
                 // The LocalBeat mark (as on the phone), then "LocalBeat" in
-                // the prism and "Studio" quieter, on one baseline.
+                // full text colour and "Studio" quieter, on one baseline.
                 let (mark, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
                 theme::logo(ui.painter(), mark, false);
                 ui.add_space(3.0);
-                let g = theme::prism_text(ui, "LocalBeat", theme::bold(22.0));
+                let g = theme::brand_text(ui, "LocalBeat", theme::bold(22.0));
                 let studio = ui.painter().layout_no_wrap("Studio".into(), theme::medium(15.0), p.dim);
                 let size = egui::vec2(g.size().x + 7.0 + studio.size().x, g.size().y);
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -605,7 +607,7 @@ impl App {
                 });
                 let playing = self.library.playing();
                 let has_song = self.library.has_song();
-                let status = playing.then_some(("", theme::prism_at(0.3)));
+                let status = playing.then_some(("", theme::brass(ui)));
                 if theme::nav_item(ui, theme::Icon::Songs, "Now Playing", self.tab == Tab::Library && self.library.is_now_open(), status)
                     .on_hover_text(if has_song { "The song playing, big" } else { "Nothing playing yet" })
                     .clicked()
@@ -659,7 +661,7 @@ impl App {
                     .collect();
                 let status = if !ripping.is_empty() {
                     let pct = ripping.iter().sum::<f32>() / ripping.len() as f32 * 100.0;
-                    (format!("{pct:.0}%"), theme::prism_at(0.25))
+                    (format!("{pct:.0}%"), theme::brass(ui))
                 } else if self.running {
                     (String::new(), theme::OK)
                 } else {
@@ -1218,15 +1220,18 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
-        let p = theme::pal(ui);
         // The full-size Now Playing view has its own controls: no bar then.
         let full_player = self.tab == Tab::Library && self.library.is_now_open();
         if !full_player {
         egui::Panel::bottom("player")
             .exact_size(94.0)
             .resizable(false)
-            .frame(egui::Frame::new().fill(p.base))
-            .show(ui, |ui| self.library.now_playing(ui));
+            // Felt in both modes, drawn with the dark style so its text stays light.
+            .frame(egui::Frame::new().fill(theme::FELT))
+            .show(ui, |ui| {
+                ui.set_style(ui.ctx().style_of(egui::Theme::Dark));
+                self.library.now_playing(ui)
+            });
         // The cover was clicked on another tab: show Now Playing there.
         if std::mem::take(&mut self.library.show_library) {
             self.tab = Tab::Library;
@@ -1484,7 +1489,7 @@ impl App {
                         match (&d.release, &d.unknown_album) {
                             (Some(r), _) => {
                                 ui.label(egui::RichText::new(&r.title).font(theme::bold(24.0)).color(p.text));
-                                ui.label(egui::RichText::new(&r.artist).font(theme::medium(16.0)).color(theme::prism_at(0.3)));
+                                ui.label(egui::RichText::new(&r.artist).font(theme::medium(16.0)).color(theme::link(ui)));
                                 let mut bits = vec![r.date.clone(), r.country.clone()];
                                 bits.extend(r.labels.first().cloned());
                                 bits.retain(|b| !b.is_empty());
@@ -1504,7 +1509,7 @@ impl App {
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             if let Some(r) = &d.release && r.media_count > 1 {
-                                theme::badge(ui, &format!("Disc {} of {}", r.medium.position, r.media_count), theme::prism_at(0.1));
+                                theme::badge(ui, &format!("Disc {} of {}", r.medium.position, r.media_count), theme::SAGE);
                             }
                             match d.in_accuraterip {
                                 Some(true) => {
@@ -1867,7 +1872,7 @@ fn track_list(ui: &mut egui::Ui, d: &Disc, time: f64, server: Option<(String, eg
                                 ui.label(egui::RichText::new("in library").color(p.faint));
                             }
                             Status::Reading { read, fraction } => {
-                                ui.label(egui::RichText::new(format!("read {read} · {:.0}%", fraction * 100.0)).font(theme::medium(13.5)).color(theme::prism_at(0.35)));
+                                ui.label(egui::RichText::new(format!("read {read} · {:.0}%", fraction * 100.0)).font(theme::medium(13.5)).color(theme::brass(ui)));
                             }
                             Status::Saved(t) => {
                                 theme::badge(ui, t.trim_start_matches("✔ "), theme::OK);
@@ -1916,7 +1921,7 @@ fn demo_cover(ctx: &egui::Context) -> egui::TextureHandle {
         for x in 0..n {
             let (fx, fy) = (x as f32 / n as f32, y as f32 / n as f32);
             let band = ((fx * 3.0 + fy * 5.0).sin() * 0.5 + 0.5) * 0.6;
-            let c = theme::lerp(theme::prism_at(fx * 0.8), egui::Color32::from_rgb(12, 14, 30), 0.35 + band * 0.5 + fy * 0.2);
+            let c = theme::lerp(theme::lerp(theme::SAGE, theme::BRASS, fx), egui::Color32::from_rgb(0x1C, 0x16, 0x12), 0.35 + band * 0.5 + fy * 0.2);
             px.push(c);
         }
     }

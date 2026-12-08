@@ -1,7 +1,9 @@
-//! "Prism": LocalBeat Studio's design language. Ink-dark surfaces (a light variant
-//! follows the desktop's setting) and one signature accent, the prism
-//! gradient, like light on the data side of a CD. Also the shared pieces:
-//! fonts, gradient painting, vector icons, cards, badges, buttons, progress.
+//! "Listening Room": the LocalBeat suite's design language, shared with the
+//! phone app (`ui/Theme.kt` in LocalBeat). The room the records live in:
+//! walnut-dark surfaces (a light variant follows the desktop's setting),
+//! turntable-felt green on the sidebar and player bar, and brass only on play
+//! actions and what is playing. Flat fills, no gradients or glows. Also the
+//! shared pieces: fonts, vector icons, cards, badges, buttons, progress.
 //! See docs/ui-redesign.md.
 
 // Pieces for the pages still to come (player, library) are here already.
@@ -12,20 +14,33 @@ use eframe::egui::{
     StrokeKind, TextStyle, Ui, Vec2, pos2, vec2,
 };
 
-/// The prism, left to right: cyan, blue, violet, magenta, amber.
-pub const PRISM: [Color32; 5] = [
-    Color32::from_rgb(62, 224, 255),
-    Color32::from_rgb(91, 140, 255),
-    Color32::from_rgb(160, 107, 255),
-    Color32::from_rgb(255, 95, 168),
-    Color32::from_rgb(255, 181, 71),
-];
+/// Brass: play buttons, progress, the playing song, the selected page.
+pub const BRASS: Color32 = Color32::from_rgb(0xC9, 0xA0, 0x4E);
+/// Brass for text and thin marks on the light ground (contrast).
+pub const BRASS_DARK: Color32 = Color32::from_rgb(0x7E, 0x5B, 0x12);
+/// Text and icons on a brass fill.
+pub const ON_BRASS: Color32 = Color32::from_rgb(0x1C, 0x16, 0x12);
+/// Turntable felt: the sidebar and player bar, in both modes.
+pub const FELT: Color32 = Color32::from_rgb(0x2E, 0x46, 0x36);
+/// Light felt green: moods, verified CD rips, lossless.
+pub const SAGE: Color32 = Color32::from_rgb(0x9C, 0xC2, 0xA5);
+/// Clay: occasions, the second category colour.
+pub const CLAY: Color32 = Color32::from_rgb(0xD9, 0x93, 0x7A);
+/// Interface accent (focus, selection, busy badges): sage. Brass is kept for playing.
+pub const ACCENT: Color32 = SAGE;
+pub const OK: Color32 = Color32::from_rgb(0x7F, 0xB5, 0x8C);
+pub const WARN: Color32 = Color32::from_rgb(0xE0, 0x91, 0x3F);
+pub const ERR: Color32 = Color32::from_rgb(0xE5, 0x73, 0x5F);
 
-/// Solid accent (focus, links, selection): the prism's violet-blue middle.
-pub const ACCENT: Color32 = Color32::from_rgb(132, 118, 255);
-pub const OK: Color32 = Color32::from_rgb(61, 220, 151);
-pub const WARN: Color32 = Color32::from_rgb(255, 181, 71);
-pub const ERR: Color32 = Color32::from_rgb(255, 107, 107);
+/// Brass for text on this mode's ground (what is playing).
+pub fn brass(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode { BRASS } else { BRASS_DARK }
+}
+
+/// Links (artist names, See all) on this mode's ground: sage, or felt on the light ground.
+pub fn link(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode { SAGE } else { FELT }
+}
 
 /// Surface and text colours for one mode.
 pub struct Palette {
@@ -44,26 +59,33 @@ pub struct Palette {
 }
 
 pub const DARK: Palette = Palette {
-    base: Color32::from_rgb(11, 12, 20),
-    content: Color32::from_rgb(16, 18, 28),
-    card: Color32::from_rgb(23, 26, 40),
-    card_hover: Color32::from_rgb(31, 35, 53),
-    line: Color32::from_rgb(42, 47, 69),
-    text: Color32::from_rgb(236, 238, 247),
-    dim: Color32::from_rgb(154, 160, 184),
-    faint: Color32::from_rgb(100, 106, 133),
+    // Side panels (queue, activity log): deeper walnut. The sidebar and
+    // player bar are FELT in both modes (main.rs).
+    base: Color32::from_rgb(0x15, 0x10, 0x0C),
+    content: Color32::from_rgb(0x1C, 0x16, 0x12),
+    card: Color32::from_rgb(0x26, 0x1E, 0x18),
+    card_hover: Color32::from_rgb(0x2D, 0x24, 0x1D),
+    line: Color32::from_rgb(0x3A, 0x30, 0x29),
+    text: Color32::from_rgb(0xED, 0xE6, 0xDA),
+    // Readable on both walnut and felt.
+    dim: Color32::from_rgb(0xB5, 0xAC, 0x9E),
+    faint: Color32::from_rgb(0x94, 0x8A, 0x7C),
 };
 
 pub const LIGHT: Palette = Palette {
-    base: Color32::from_rgb(238, 239, 246),
-    content: Color32::from_rgb(248, 248, 252),
-    card: Color32::from_rgb(255, 255, 255),
-    card_hover: Color32::from_rgb(241, 241, 250),
-    line: Color32::from_rgb(222, 224, 236),
-    text: Color32::from_rgb(20, 22, 37),
-    dim: Color32::from_rgb(92, 97, 122),
-    faint: Color32::from_rgb(146, 150, 172),
+    // Side panels (queue, activity log): a shade darker than the oak ground.
+    base: Color32::from_rgb(0xEA, 0xE4, 0xDA),
+    content: Color32::from_rgb(0xF3, 0xEF, 0xE8),
+    card: Color32::from_rgb(0xFB, 0xF9, 0xF5),
+    card_hover: Color32::from_rgb(0xEE, 0xE9, 0xE1),
+    line: Color32::from_rgb(0xD8, 0xD0, 0xC4),
+    text: Color32::from_rgb(0x1F, 0x1A, 0x15),
+    dim: Color32::from_rgb(0x6B, 0x61, 0x56),
+    faint: Color32::from_rgb(0x8F, 0x84, 0x78),
 };
+
+/// Recessed fields (text inputs) in dark mode: deeper than walnut.
+const WELL: Color32 = Color32::from_rgb(0x15, 0x10, 0x0C);
 
 pub fn pal(ui: &Ui) -> &'static Palette {
     if ui.visuals().dark_mode { &DARK } else { &LIGHT }
@@ -71,13 +93,6 @@ pub fn pal(ui: &Ui) -> &'static Palette {
 
 pub fn pal_ctx(ctx: &egui::Context) -> &'static Palette {
     if ctx.theme() == egui::Theme::Dark { &DARK } else { &LIGHT }
-}
-
-/// Colour at `t` (0..1) along the prism.
-pub fn prism_at(t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0) * (PRISM.len() - 1) as f32;
-    let i = (t.floor() as usize).min(PRISM.len() - 2);
-    lerp(PRISM[i], PRISM[i + 1], t - i as f32)
 }
 
 pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -190,8 +205,8 @@ pub fn apply(ctx: &egui::Context) {
         let p = if v.dark_mode { &DARK } else { &LIGHT };
         v.panel_fill = p.content;
         v.window_fill = p.card;
-        v.extreme_bg_color = if v.dark_mode { p.base } else { p.card };
-        v.text_edit_bg_color = Some(if v.dark_mode { p.base } else { p.card });
+        v.extreme_bg_color = if v.dark_mode { WELL } else { p.card };
+        v.text_edit_bg_color = Some(if v.dark_mode { WELL } else { p.card });
         v.faint_bg_color = p.card;
         v.code_bg_color = p.card;
         v.window_stroke = Stroke::new(1.0, p.line);
@@ -199,7 +214,7 @@ pub fn apply(ctx: &egui::Context) {
         v.menu_corner_radius = CornerRadius::same(10);
         v.window_shadow = egui::Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(110) };
         v.popup_shadow = egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(90) };
-        v.hyperlink_color = ACCENT;
+        v.hyperlink_color = if v.dark_mode { SAGE } else { FELT };
         v.selection.bg_fill = with_alpha(ACCENT, if v.dark_mode { 0.45 } else { 0.30 });
         v.selection.stroke = Stroke::new(1.0, p.text);
         v.warn_fg_color = WARN;
@@ -232,10 +247,10 @@ pub fn apply(ctx: &egui::Context) {
 
 // ---------------------------------------------------------------- painting
 
-/// A rounded rectangle filled with the prism, left to right. `alpha`
-/// scales its opacity.
-pub fn prism_rect(painter: &egui::Painter, rect: Rect, radius: f32, alpha: f32) {
-    gradient_rect(painter, rect, radius, |t| with_alpha(prism_at(t), alpha));
+/// A rounded rectangle filled with brass (play buttons, the selected tab's
+/// underline). `alpha` scales its opacity.
+pub fn brass_rect(painter: &egui::Painter, rect: Rect, radius: f32, alpha: f32) {
+    painter.rect_filled(rect, radius, with_alpha(BRASS, alpha));
 }
 
 /// A rounded rectangle whose colour runs left to right as `color(t)`.
@@ -271,35 +286,9 @@ pub fn gradient_rect(painter: &egui::Painter, rect: Rect, radius: f32, color: im
     painter.add(Shape::mesh(mesh));
 }
 
-/// A soft prism glow fading downwards (behind page headers).
-pub fn glow(painter: &egui::Painter, rect: Rect, strength: f32) {
-    let cols = 24;
-    let mut mesh = Mesh::default();
-    for i in 0..=cols {
-        let t = i as f32 / cols as f32;
-        let x = rect.left() + rect.width() * t;
-        // Brighter towards the left, like light catching the disc's edge.
-        let a = strength * (1.0 - 0.6 * t);
-        mesh.colored_vertex(pos2(x, rect.top()), with_alpha(prism_at(t), a));
-        mesh.colored_vertex(pos2(x, rect.bottom()), Color32::TRANSPARENT);
-    }
-    for i in 0..cols as u32 {
-        let (a, b, c, d) = (2 * i, 2 * i + 1, 2 * i + 2, 2 * i + 3);
-        mesh.add_triangle(a, b, c);
-        mesh.add_triangle(b, d, c);
-    }
-    painter.add(Shape::mesh(mesh));
-}
-
-/// Text with each letter coloured along the prism.
-pub fn prism_text(ui: &Ui, text: &str, font: FontId) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::default();
-    let n = text.chars().count().max(2) as f32 - 1.0;
-    for (i, ch) in text.chars().enumerate() {
-        let fmt = egui::TextFormat { font_id: font.clone(), color: prism_at(i as f32 / n), ..Default::default() };
-        job.append(&ch.to_string(), 0.0, fmt);
-    }
-    ui.painter().layout_job(job)
+/// The "LocalBeat" wordmark in the sidebar.
+pub fn brand_text(ui: &Ui, text: &str, font: FontId) -> std::sync::Arc<egui::Galley> {
+    ui.painter().layout_no_wrap(text.to_string(), font, pal(ui).text)
 }
 
 // ---------------------------------------------------------------- icons
@@ -570,12 +559,8 @@ pub fn section_label(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text.to_uppercase()).font(medium(11.0)).color(pal(ui).faint).extra_letter_spacing(1.2));
 }
 
-/// A page title with an optional subtitle, over a soft prism glow.
+/// A page title with an optional subtitle.
 pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str, right: impl FnOnce(&mut Ui)) {
-    // The glow covers the whole panel (its clip rect), not just the margins.
-    let area = ui.clip_rect();
-    let glow_rect = Rect::from_min_size(area.min, vec2(area.width(), 150.0));
-    glow(ui.painter(), glow_rect, if ui.visuals().dark_mode { 0.16 } else { 0.10 });
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.label(RichText::new(title).font(bold(28.0)).color(pal(ui).text));
@@ -641,7 +626,7 @@ pub fn control_button(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> Res
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
-    /// Prism-filled: the page's main action.
+    /// Brass-filled: the page's main action.
     Primary,
     /// Card-coloured.
     Secondary,
@@ -661,16 +646,14 @@ pub fn button(ui: &mut Ui, icon: Option<Icon>, text: &str, kind: Kind) -> Respon
     let hovered = resp.hovered() && enabled;
     let painter = ui.painter();
     let fg = match kind {
-        Kind::Primary => Color32::WHITE,
+        Kind::Primary => ON_BRASS,
         Kind::Danger => ERR,
         Kind::Secondary => p.text,
     };
     let fg = if enabled { fg } else { p.faint };
     match kind {
         Kind::Primary if enabled => {
-            prism_rect(painter, rect, 16.0, if hovered { 1.0 } else { 0.88 });
-            // Darken a little so white text stays readable on the light end.
-            painter.rect_filled(rect, 16.0, Color32::from_black_alpha(if hovered { 30 } else { 50 }));
+            brass_rect(painter, rect, 16.0, if hovered { 1.0 } else { 0.9 });
         }
         Kind::Danger => {
             painter.rect_filled(rect, 16.0, if hovered { with_alpha(ERR, 0.14) } else { p.card });
@@ -696,7 +679,7 @@ pub fn button(ui: &mut Ui, icon: Option<Icon>, text: &str, kind: Kind) -> Respon
     resp
 }
 
-/// A slim progress bar filled with the prism, optional text to its right.
+/// A slim progress bar filled with brass, optional text to its right.
 pub fn progress(ui: &mut Ui, fraction: f32, width: f32, text: Option<&str>) {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
@@ -705,8 +688,7 @@ pub fn progress(ui: &mut Ui, fraction: f32, width: f32, text: Option<&str>) {
         let f = fraction.clamp(0.0, 1.0);
         if f > 0.0 {
             let fill = Rect::from_min_size(rect.min, vec2((rect.width() * f).max(6.0), rect.height()));
-            // The gradient spans the whole bar, so the colour says how far along.
-            gradient_rect(ui.painter(), fill, 3.0, |t| prism_at(t * f));
+            ui.painter().rect_filled(fill, 3.0, BRASS);
         }
         if let Some(t) = text {
             ui.label(RichText::new(t).color(p.dim).small());
@@ -715,7 +697,7 @@ pub fn progress(ui: &mut Ui, fraction: f32, width: f32, text: Option<&str>) {
 }
 
 /// One row of the sidebar: icon, label and an optional status on the right.
-/// The selected row gets a card background and a prism marker.
+/// The selected row gets a card background and a brass icon.
 /// A sidebar item's height (the sidebar reserves room for the ones pinned
 /// at its bottom from this).
 pub const NAV_ITEM_HEIGHT: f32 = 34.0;
@@ -727,21 +709,10 @@ pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, selected: bool, status: Op
     let painter = ui.painter();
     if selected {
         painter.rect_filled(rect, 9.0, p.card_hover);
-        let bar = Rect::from_min_size(rect.left_top() + vec2(0.0, 8.0), vec2(3.0, rect.height() - 16.0));
-        // Vertical prism marker.
-        let mut mesh = Mesh::default();
-        for (i, y) in [bar.top(), bar.bottom()].iter().enumerate() {
-            let c = prism_at(i as f32 * 0.6);
-            mesh.colored_vertex(pos2(bar.left(), *y), c);
-            mesh.colored_vertex(pos2(bar.right(), *y), c);
-        }
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(1, 3, 2);
-        painter.add(Shape::mesh(mesh));
     } else if resp.hovered() {
         painter.rect_filled(rect, 9.0, p.card);
     }
-    let icon_color = if selected { prism_at(0.3) } else { p.dim };
+    let icon_color = if selected { brass(ui) } else { p.dim };
     paint_icon(painter, Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), Vec2::splat(17.0)), icon, icon_color);
     painter.text(
         pos2(rect.left() + 42.0, rect.center().y),
@@ -779,7 +750,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     let painter = ui.painter();
     painter.rect_filled(track, 10.0, p.line);
     if t > 0.0 {
-        gradient_rect(painter, track, 10.0, |x| with_alpha(prism_at(x * 0.6), t));
+        painter.rect_filled(track, 10.0, with_alpha(SAGE, t));
     }
     let knob = pos2(track.left() + 10.0 + 16.0 * t, track.center().y);
     painter.circle_filled(knob, 7.5, Color32::WHITE);
@@ -787,13 +758,13 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     resp
 }
 
-/// A CD seen from its data side: dark body, a prism sheen in two opposite
-/// bands (like a disc under a lamp), the album cover as its label, and the
+/// A CD seen from its data side: dark body, a gold sheen in two opposite
+/// bands (like a gold CD-R under a lamp), the album cover as its label, and the
 /// spindle hole. `spin` = the angle in radians when it's turning (the label
 /// turns with it); None = at rest.
 pub fn disc(painter: &egui::Painter, center: Pos2, r: f32, spin: Option<f32>, label: Option<egui::TextureId>, dark: bool) {
     use std::f32::consts::{PI, TAU};
-    let body = if dark { Color32::from_rgb(30, 33, 50) } else { Color32::from_rgb(208, 212, 226) };
+    let body = if dark { Color32::from_rgb(0x2D, 0x24, 0x1D) } else { Color32::from_rgb(0xDC, 0xD4, 0xC9) };
     painter.circle_filled(center, r, body);
     let angle = spin.unwrap_or(0.5);
     let strength = if spin.is_some() { 1.0 } else { 0.55 };
@@ -805,7 +776,7 @@ pub fn disc(painter: &egui::Painter, center: Pos2, r: f32, spin: Option<f32>, la
         let rel = th - angle;
         let band = (rel * 2.0).cos().max(0.0).powi(3);
         let a = (0.10 + 0.70 * band) * strength;
-        let c = prism_at((rel / PI).rem_euclid(1.0));
+        let c = lerp(BRASS, Color32::from_rgb(0xF0, 0xDD, 0xB0), (rel / PI).rem_euclid(1.0));
         let dir = vec2(th.cos(), th.sin());
         mesh.colored_vertex(center + dir * r * 0.985, with_alpha(c, a));
         mesh.colored_vertex(center + dir * inner, with_alpha(c, a * 0.25));
@@ -847,11 +818,11 @@ pub fn disc(painter: &egui::Painter, center: Pos2, r: f32, spin: Option<f32>, la
             painter.circle_filled(center, label_r, if dark { DARK.card_hover } else { LIGHT.card });
         }
     }
-    painter.circle_filled(center, r * 0.085, if dark { DARK.base } else { LIGHT.base });
+    painter.circle_filled(center, r * 0.085, if dark { WELL } else { LIGHT.content });
     painter.circle_stroke(center, r * 0.13, Stroke::new(1.0, Color32::from_white_alpha(if dark { 30 } else { 120 })));
 }
 
-/// A small rotating arc in prism colours (work in progress).
+/// A small rotating brass arc that fades along its length (work in progress).
 pub fn spinner(painter: &egui::Painter, center: Pos2, r: f32, time: f64) {
     let start = (time * 5.0) as f32;
     let n = 24;
@@ -862,7 +833,7 @@ pub fn spinner(painter: &egui::Painter, center: Pos2, r: f32, time: f64) {
         let a1 = start + t1 * 4.4;
         painter.line_segment(
             [center + vec2(a0.cos(), a0.sin()) * r, center + vec2(a1.cos(), a1.sin()) * r],
-            Stroke::new(2.2, prism_at(t0)),
+            Stroke::new(2.2, with_alpha(BRASS, 0.25 + 0.75 * t0)),
         );
     }
 }
@@ -874,7 +845,7 @@ pub fn one_line(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f3
     ui.painter().layout_job(job)
 }
 
-/// A slim bar you can click or drag: the prism shows the part done. Returns
+/// A slim bar you can click or drag: brass shows the part done. Returns
 /// the new fraction once the user lets go (or clicks). While dragging,
 /// `preview` holds where the knob is.
 pub fn seek_bar(ui: &mut Ui, width: f32, fraction: f32, preview: &mut Option<f32>) -> Option<f32> {
@@ -898,7 +869,7 @@ pub fn seek_bar(ui: &mut Ui, width: f32, fraction: f32, preview: &mut Option<f32
     ui.painter().rect_filled(track, h / 2.0, p.line);
     if f > 0.0 {
         let fill = Rect::from_min_size(track.min, vec2((track.width() * f).max(h), h));
-        gradient_rect(ui.painter(), fill, h / 2.0, |t| prism_at(t * f));
+        ui.painter().rect_filled(fill, h / 2.0, BRASS);
     }
     if hot {
         ui.painter().circle_filled(pos2(track.left() + track.width() * f, track.center().y), 7.0, Color32::WHITE);
@@ -920,7 +891,7 @@ pub fn mini_slider(ui: &mut Ui, width: f32, value: f32) -> Option<f32> {
     let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
     ui.painter().rect_filled(track, 2.0, p.line);
     let fill = Rect::from_min_size(track.min, vec2(track.width() * v, 4.0));
-    ui.painter().rect_filled(fill, 2.0, if resp.hovered() || resp.dragged() { prism_at(0.3) } else { p.dim });
+    ui.painter().rect_filled(fill, 2.0, if resp.hovered() || resp.dragged() { BRASS } else { p.dim });
     if resp.hovered() || resp.dragged() {
         ui.painter().circle_filled(pos2(fill.right(), track.center().y), 6.0, Color32::WHITE);
     }
@@ -935,7 +906,7 @@ pub fn equalizer(painter: &egui::Painter, rect: Rect, time: f64, moving: bool) {
         let w = rect.width() / 5.0;
         let x = rect.left() + w * (2 * i) as f32;
         let bar = Rect::from_min_max(pos2(x, rect.bottom() - rect.height() * h), pos2(x + w, rect.bottom()));
-        painter.rect_filled(bar, 1.0, prism_at(0.15 + 0.25 * i as f32));
+        painter.rect_filled(bar, 1.0, BRASS);
     }
 }
 
