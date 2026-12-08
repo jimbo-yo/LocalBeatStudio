@@ -272,6 +272,181 @@ impl Subsonic {
         let v = self.call("getUsers", &[])?;
         Ok(v["users"]["user"].as_array().into_iter().flatten().filter_map(|u| u["username"].as_str().map(str::to_string)).collect())
     }
+
+    /// All devices belonging to the caller's user (`localbeatKept` extension).
+    pub fn devices(&self) -> Result<Vec<DeviceSummary>> {
+        let v = self.call("getDevices", &[]).map_err(kept_not_supported)?;
+        let list = v["devices"]["device"].as_array().cloned().unwrap_or_default();
+        list.into_iter()
+            .map(|d| serde_json::from_value(d).context("reading device summary"))
+            .collect()
+    }
+
+    /// A device's Kept albums & playlists (`localbeatKept` extension).
+    pub fn kept(&self, device: &str) -> Result<DeviceKept> {
+        let params: Vec<(&str, &str)> = if device.is_empty() { vec![] } else { vec![("device", device)] };
+        let v = self.call("getKept", &params).map_err(kept_not_supported)?;
+        serde_json::from_value(v["kept"].clone()).context("reading device kept list")
+    }
+
+    /// Applies item-level Kept edits for `device` via formPost (`localbeatKept` extension).
+    pub fn update_kept(&self, device: &str, ops: &[KeptOp]) -> Result<DeviceKept> {
+        let mut params = Vec::with_capacity(ops.len() + 1);
+        if !device.is_empty() {
+            params.push(("device", device.to_string()));
+        }
+        for op in ops {
+            match op {
+                KeptOp::AddAlbum(id) => params.push(("addAlbum", id.clone())),
+                KeptOp::RemoveAlbum(id) => params.push(("removeAlbum", id.clone())),
+                KeptOp::AddPlaylist(id) => params.push(("addPlaylist", id.clone())),
+                KeptOp::RemovePlaylist(id) => params.push(("removePlaylist", id.clone())),
+            }
+        }
+        let v = self.post("updateKept", &params).map_err(kept_not_supported)?;
+        serde_json::from_value(v["kept"].clone()).context("reading updated kept list")
+    }
+}
+
+fn kept_not_supported(e: anyhow::Error) -> anyhow::Error {
+    if e.to_string().contains("Not implemented") {
+        anyhow!("this music server doesn't support Kept device management yet (update LocalBeatServer)")
+    } else {
+        e
+    }
+}
+
+/// One device belonging to the current user (`getDevices`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DeviceSummary {
+    pub name: String,
+    #[serde(rename = "self")]
+    pub is_self: bool,
+    pub album_count: usize,
+    pub playlist_count: usize,
+    pub changed: Option<String>,
+    pub status: Option<DeviceStatus>,
+}
+
+/// Storage and Kept download progress reported by a device.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DeviceStatus {
+    pub free_bytes: u64,
+    pub kept_bytes: u64,
+    pub ready_songs: u64,
+    pub total_songs: u64,
+    pub reported: Option<String>,
+}
+
+/// Full Kept list for one device (`getKept` / `updateKept`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DeviceKept {
+    pub device: String,
+    pub albums: Vec<String>,
+    pub playlists: Vec<String>,
+    pub changed: Option<String>,
+    pub status: Option<DeviceStatus>,
+}
+
+/// One item-level change to a device's Kept list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeptOp {
+    AddAlbum(String),
+    RemoveAlbum(String),
+    AddPlaylist(String),
+    RemovePlaylist(String),
+}
+
+/// Computes the shared LocalBeat album ID (`"a" + sha1(key)[..8 hex]`) matching
+/// the phone app (`Library.kt`): MusicBrainz release ID when present, else
+/// folded artist + album title.
+pub fn shared_album_id(musicbrainz_id: &str, artist: &str, title: &str) -> String {
+    let mb = musicbrainz_id.trim();
+    let key = if !mb.is_empty() {
+        format!("mb:{}", mb.to_lowercase())
+    } else {
+        format!("tag:{}\0{}", fold_shared(artist), fold_shared(title))
+    };
+    format!("a{}", sha1_short_hex(key.as_bytes()))
+}
+
+fn fold_shared(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.trim().chars() {
+        let mapped = match ch {
+            '\u{2019}' | '\u{2018}' => '\'',
+            '\u{201C}' | '\u{201D}' => '"',
+            c if c.is_whitespace() => ' ',
+            c => c,
+        };
+        if mapped == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lc in mapped.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// First 8 bytes (16 lowercase hex chars) of SHA-1, matching `Library.kt`'s `shortHash`.
+fn sha1_short_hex(input: &[u8]) -> String {
+    let mut h0: u32 = 0x67452301;
+    let mut h1: u32 = 0xEFCDAB89;
+    let mut h2: u32 = 0x98BADCFE;
+    let mut h3: u32 = 0x10325476;
+    let mut h4: u32 = 0xC3D2E1F0;
+
+    let bit_len = (input.len() as u64) * 8;
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+    format!("{h0:08x}{h1:08x}")
 }
 
 /// [Subsonic::server_status]: the `serverStatus` object.
@@ -456,5 +631,22 @@ mod tests {
         assert!(albums_match(&r, "", "OK Computer"));
         assert!(!albums_match(&r, "Someone Else", "OK Computer"));
         assert!(!albums_match(&json!({"searchResult3": {}}), "", "OK Computer"));
+    }
+
+    #[test]
+    fn shared_album_id_matches_sha1_and_folding() {
+        // FIPS 180-4 SHA-1("abc") = a9993e364706816a ba3e25717850c26c9cd0d89d
+        assert_eq!(sha1_short_hex(b"abc"), "a9993e364706816a");
+
+        // MusicBrainz release ID wins and is lowercased.
+        let id1 = shared_album_id("A1B2C3", "Andrew W.K.", "I Get Wet");
+        let id2 = shared_album_id("a1b2c3", "Other", "Other");
+        assert_eq!(id1, id2);
+        assert!(id1.starts_with('a') && id1.len() == 17);
+
+        // Without MBID: curly/straight quotes, case, and whitespace fold identically.
+        let q1 = shared_album_id("", "Guns N\u{2019} Roses", "Appetite  for Destruction");
+        let q2 = shared_album_id("", "guns n' roses", "appetite for destruction");
+        assert_eq!(q1, q2);
     }
 }

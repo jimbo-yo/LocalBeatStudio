@@ -289,6 +289,7 @@ impl App {
         let library = library_ui::LibraryUi::new(&settings, &ctx, hwnd);
         // A new install (no settings file yet) opens on the Welcome screen.
         let first_run = !Prefs::exists(&settings);
+        theme::set_mode(&ctx, prefs.theme);
         let mut app = App {
             library,
             pusher,
@@ -1148,9 +1149,6 @@ impl App {
             self.handle_welcome_event(ev, ctx);
         }
         self.invites.show(ctx, &self.settings, &self.prefs);
-        for line in self.phone.poll(&self.settings, &mut self.prefs, ctx) {
-            self.log(line);
-        }
         for line in self.settings_page.poll(&self.settings, &mut self.prefs, ctx) {
             self.log(line);
         }
@@ -1187,6 +1185,9 @@ impl App {
         let settings = self.settings.clone();
         for line in self.repairs.poll(&settings, ctx) {
             self.log(line);
+        }
+        if std::mem::take(&mut self.repairs.rescan_wanted) {
+            self.library.rescan(ctx);
         }
         self.server.poll(&settings);
         for line in self.library.poll(ctx) {
@@ -1336,14 +1337,14 @@ impl App {
         if self.tab == Tab::Settings {
             egui::CentralPanel::default().frame(page).show(ui, |ui| {
                 theme::page_header(ui, "Settings", "This computer and the music server", |_| {});
-                self.settings_page.ui(ui, &self.settings, &mut self.prefs, &mut self.phone);
+                self.settings_page.ui(ui, &self.settings, &mut self.prefs);
             });
             self.choice_window(ctx);
             return;
         }
         if self.tab == Tab::Phone {
             egui::CentralPanel::default().frame(page).show(ui, |ui| {
-                theme::page_header(ui, "Phone", "Pick the albums to keep on the phone, then sync", |_| {});
+                theme::page_header(ui, "Phone", "Pick the albums and playlists to keep on your devices", |_| {});
                 self.phone.ui(ui, &self.settings, &mut self.prefs);
             });
             self.choice_window(ctx);

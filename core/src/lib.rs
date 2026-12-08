@@ -3,6 +3,7 @@
 
 pub mod accuraterip;
 pub mod ai_enrich;
+pub mod ai_provider;
 pub mod cover_finder;
 pub mod covers;
 pub mod ctdb;

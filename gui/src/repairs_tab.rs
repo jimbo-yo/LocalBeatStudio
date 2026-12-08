@@ -2,31 +2,44 @@
 //! (from `<cache>/rejected`), what the last CUETools repair did, and what to
 //! do next. Stays put when another disc goes in, unlike the drive's card.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 
 use eframe::egui::{self, RichText};
 use localbeat_core::config::Settings;
-use localbeat_core::repair_disc::{self, DamagedDisc};
+use localbeat_core::repair_disc::{self, AudioQuality, DamagedDisc};
 
 use crate::theme::{self, Icon, Kind};
 
 pub struct RepairsTab {
     discs: Option<Vec<DamagedDisc>>,
     loading: Option<Receiver<Vec<DamagedDisc>>>,
-    /// Repairs running from this page, by rejected folder.
+    /// Background audio-quality scan streaming `(rejected_dir, track -> quality)`.
+    quality_rx: Option<Receiver<(PathBuf, BTreeMap<usize, AudioQuality>)>>,
+    /// Repairs or keep-unverified jobs running from this page, by rejected folder.
     running: HashMap<PathBuf, Receiver<Result<String, String>>>,
     covers: HashMap<PathBuf, Option<egui::TextureHandle>>,
     /// "Really clear?" asked for this disc.
     confirm_clear: Option<PathBuf>,
     /// The page should look again (a repair finished somewhere).
     pub stale: bool,
+    /// Set when a repair or keep-unverified wrote files to the album.
+    pub rescan_wanted: bool,
 }
 
 impl RepairsTab {
     pub fn new() -> Self {
-        RepairsTab { discs: None, loading: None, running: HashMap::new(), covers: HashMap::new(), confirm_clear: None, stale: true }
+        RepairsTab {
+            discs: None,
+            loading: None,
+            quality_rx: None,
+            running: HashMap::new(),
+            covers: HashMap::new(),
+            confirm_clear: None,
+            stale: true,
+            rescan_wanted: false,
+        }
     }
 
     /// Discs with tracks still missing (for the sidebar count).
@@ -55,12 +68,59 @@ impl RepairsTab {
             self.refresh(s, ctx);
         }
         if let Some(d) = self.loading.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            let need_check: Vec<DamagedDisc> = d
+                .iter()
+                .filter(|disc| disc.missing.iter().any(|(t, _)| !disc.quality.contains_key(t)))
+                .cloned()
+                .collect();
             self.discs = Some(d);
             self.loading = None;
+            if !need_check.is_empty() {
+                let (tx, rx) = channel();
+                let ctx2 = ctx.clone();
+                std::thread::spawn(move || {
+                    for disc in need_check {
+                        let q = repair_disc::check_disc_quality(&disc);
+                        if tx.send((disc.rejected, q)).is_err() {
+                            break;
+                        }
+                        ctx2.request_repaint();
+                    }
+                });
+                self.quality_rx = Some(rx);
+            } else {
+                self.quality_rx = None;
+            }
         }
+        if let Some(rx) = &self.quality_rx {
+            let mut disconnected = false;
+            loop {
+                match rx.try_recv() {
+                    Ok((dir, q)) => {
+                        if let Some(discs) = &mut self.discs
+                            && let Some(d) = discs.iter_mut().find(|x| x.rejected == dir)
+                        {
+                            d.quality = q;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if disconnected {
+                self.quality_rx = None;
+            }
+        }
+        let mut any_ok = false;
         let done: Vec<PathBuf> = self.running.iter().filter_map(|(k, rx)| rx.try_recv().ok().map(|r| (k.clone(), r))).map(|(k, r)| {
             lines.push(match r {
-                Ok(t) => format!("Repair: {t}"),
+                Ok(t) => {
+                    any_ok = true;
+                    format!("Repair: {t}")
+                }
                 Err(e) => format!("Repair failed: {e}"),
             });
             k
@@ -68,6 +128,9 @@ impl RepairsTab {
         if !done.is_empty() {
             for k in done {
                 self.running.remove(&k);
+            }
+            if any_ok {
+                self.rescan_wanted = true;
             }
             self.refresh(s, ctx);
         }
@@ -120,10 +183,38 @@ impl RepairsTab {
                             ui.label(RichText::new(&d.artist).color(theme::prism_at(0.3)));
                             ui.add_space(4.0);
                             if d.missing.is_empty() {
-                                theme::badge(ui, "COMPLETE", theme::OK);
-                                ui.label(RichText::new("Every track is in the library now; what's left here are old reads.").color(p.dim));
+                                if d.unverified_in_album.is_empty() {
+                                    theme::badge(ui, "COMPLETE", theme::OK);
+                                    ui.label(RichText::new("Every track is in the library now; what's left here are old reads.").color(p.dim));
+                                } else {
+                                    let list: Vec<String> = d.unverified_in_album.iter().map(|t| t.to_string()).collect();
+                                    ui.horizontal_wrapped(|ui| {
+                                        theme::badge(ui, &format!("{} UNVERIFIED", d.unverified_in_album.len()), theme::WARN);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Track{} {} in the library (unverified); saved reads kept here in case you re-rip or repair later.",
+                                                if d.unverified_in_album.len() > 1 { "s" } else { "" },
+                                                list.join(", ")
+                                            ))
+                                            .color(p.dim),
+                                        );
+                                    });
+                                }
                             } else {
-                                let list: Vec<String> = d.missing.iter().map(|(t, r)| if *r > 0 { format!("{t} ({r} reads)") } else { format!("{t}") }).collect();
+                                let list: Vec<String> = d
+                                    .missing
+                                    .iter()
+                                    .map(|(t, r)| {
+                                        let mut parts = Vec::new();
+                                        if *r > 0 {
+                                            parts.push(format!("{r} reads"));
+                                        }
+                                        if let Some(q) = d.quality.get(t) {
+                                            parts.push(q.summary());
+                                        }
+                                        if parts.is_empty() { format!("{t}") } else { format!("{t} ({})", parts.join(", ")) }
+                                    })
+                                    .collect();
                                 ui.horizontal_wrapped(|ui| {
                                     theme::badge(ui, &format!("{} MISSING", d.missing.len()), theme::WARN);
                                     ui.label(RichText::new(format!("Track{} {}", if d.missing.len() > 1 { "s" } else { "" }, list.join(", "))).color(p.text));
@@ -155,15 +246,36 @@ impl RepairsTab {
                                 );
                             }
                             ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if !d.missing.is_empty() {
-                                    let label = if running { "Repairing…" } else { "Try repair again" };
+                            let clean = d.clean_missing();
+                            ui.horizontal_wrapped(|ui| {
+                                if !d.missing.is_empty() || !d.unverified_in_album.is_empty() {
+                                    let label = if running { "Working…" } else { "Try repair again" };
                                     let r = ui.add_enabled_ui(!running && d.cdtoc.is_some(), |ui| theme::button(ui, Some(Icon::Refresh), label, Kind::Primary));
                                     if r.inner.on_hover_text("Run the CUETools repair again on the saved reads (no disc needed)").clicked() {
                                         self.start_repair(s, d, &ctx);
                                         lines.push(format!("Repairing {} – {} again…", d.artist, d.title));
                                     }
-                                } else {
+                                }
+                                if !clean.is_empty() {
+                                    let label = if running {
+                                        "Working…".to_string()
+                                    } else if clean.len() == d.missing.len() {
+                                        format!("Keep unverified ({})", clean.len())
+                                    } else {
+                                        format!("Keep {} clean unverified", clean.len())
+                                    };
+                                    let r = ui.add_enabled_ui(!running, |ui| theme::button(ui, Some(Icon::Check), &label, Kind::Secondary));
+                                    if r.inner
+                                        .on_hover_text(
+                                            "Write the audibly-clean track(s) into the library using the bit-voted reads, tagged ACCURATERIP=unverified. Saved reads stay here so you can still re-rip or repair later.",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.start_keep_unverified(s, d, clean.clone(), &ctx);
+                                        lines.push(format!("Keeping {} audibly-clean track(s) unverified for {} – {}…", clean.len(), d.artist, d.title));
+                                    }
+                                }
+                                if d.missing.is_empty() {
                                     let asking = self.confirm_clear.as_ref() == Some(&d.rejected);
                                     let label = if asking { "Really clear?" } else { "Clear leftovers" };
                                     if theme::button(ui, Some(Icon::Cross), label, if asking { Kind::Danger } else { Kind::Secondary }).clicked() {
@@ -200,6 +312,20 @@ impl RepairsTab {
             let r = repair_disc::repair_disc(&s, &d2.album, &cdtoc, Some(&d2.rejected), true).and_then(|r| {
                 repair_disc::save_record(&r, &d2.album, &d2.rejected, &d2.disc_suffix)?;
                 Ok(format!("{} – {}: {}", d2.artist, d2.title, r.summary()))
+            });
+            let _ = tx.send(r.map_err(|e| format!("{e:#}")));
+            ctx.request_repaint();
+        });
+        self.running.insert(d.rejected.clone(), rx);
+    }
+
+    fn start_keep_unverified(&mut self, s: &Settings, d: &DamagedDisc, tracks: Vec<usize>, ctx: &egui::Context) {
+        let (tx, rx) = channel();
+        let (s, d2, ctx) = (s.clone(), d.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = repair_disc::keep_unverified(&s, &d2, &tracks).map(|written| {
+                let list: Vec<String> = written.iter().map(|t| t.to_string()).collect();
+                format!("{} – {}: kept track(s) {} unverified", d2.artist, d2.title, list.join(", "))
             });
             let _ = tx.send(r.map_err(|e| format!("{e:#}")));
             ctx.request_repaint();

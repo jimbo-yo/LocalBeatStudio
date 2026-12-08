@@ -30,9 +30,29 @@ use std::borrow::Cow;
 use crate::library::{Album, Library, norm};
 
 pub const AI_ENRICHED_KEY: &str = "LOCALBEAT_AI_ENRICHED";
+pub const ENERGY_KEY: &str = "LOCALBEAT_ENERGY";
+pub const TEMPO_KEY: &str = "LOCALBEAT_TEMPO";
+pub const VOCAL_KEY: &str = "LOCALBEAT_VOCAL";
+pub const FAMILIARITY_KEY: &str = "LOCALBEAT_FAMILIARITY";
+pub const OCCASION_KEY: &str = "LOCALBEAT_OCCASION";
+pub const SONG_YEAR_KEY: &str = "LOCALBEAT_SONG_YEAR";
+
 pub const MP4_AI_ENRICHED_KEY: &str = "----:com.apple.iTunes:LOCALBEAT_AI_ENRICHED";
 pub const MP4_MOOD_KEY: &str = "----:com.apple.iTunes:MOOD";
-pub const DEFAULT_BATCH_SIZE: usize = 60;
+pub const MP4_ENERGY_KEY: &str = "----:com.apple.iTunes:LOCALBEAT_ENERGY";
+pub const MP4_TEMPO_KEY: &str = "----:com.apple.iTunes:LOCALBEAT_TEMPO";
+pub const MP4_VOCAL_KEY: &str = "----:com.apple.iTunes:LOCALBEAT_VOCAL";
+pub const MP4_FAMILIARITY_KEY: &str = "----:com.apple.iTunes:LOCALBEAT_FAMILIARITY";
+pub const MP4_OCCASION_KEY: &str = "----:com.apple.iTunes:LOCALBEAT_OCCASION";
+pub const MP4_SONG_YEAR_KEY: &str = "----:com.apple.iTunes:LOCALBEAT_SONG_YEAR";
+pub const DEFAULT_BATCH_SIZE: usize = 5;
+pub const DEFAULT_API_CHUNK_ALBUMS: usize = 3;
+pub const DEFAULT_API_CHUNK_SONGS: usize = 45;
+
+pub const ENERGIES: [&str; 3] = ["Low", "Medium", "High"];
+pub const TEMPOS: [&str; 3] = ["Slow", "Mid", "Fast"];
+pub const VOCALS: [&str; 3] = ["Vocal", "Instrumental", "Spoken"];
+pub const FAMILIARITIES: [&str; 3] = ["Hit", "Album cut", "Deep cut"];
 
 // ---------------------------------------------------------------- taxonomy
 
@@ -46,17 +66,24 @@ pub struct BroadGenre {
 pub struct Taxonomy {
     pub version: String,
     pub broad_genres: Vec<BroadGenre>,
+    /// Subgenres allowed alongside *any* broad genre (e.g. "Christmas").
+    #[serde(default)]
+    pub cross_cutting_subgenres: Vec<String>,
     pub moods: Vec<String>,
+    /// Setting/activity tags per song (e.g. "Dinner Party", "Road Trip").
+    #[serde(default)]
+    pub occasions: Vec<String>,
 }
 
 impl Taxonomy {
-    pub fn default_v1() -> Self {
+    /// Current default v2 taxonomy (ADR-0001).
+    pub fn default_v2() -> Self {
         let bg = |name: &str, subs: &[&str]| BroadGenre {
             name: name.to_string(),
             subgenres: subs.iter().map(|s| (*s).to_string()).collect(),
         };
         Taxonomy {
-            version: "v1".to_string(),
+            version: "v2".to_string(),
             broad_genres: vec![
                 bg(
                     "Rock",
@@ -201,6 +228,7 @@ impl Taxonomy {
                     ],
                 ),
             ],
+            cross_cutting_subgenres: vec!["Christmas".to_string()],
             moods: [
                 "Upbeat",
                 "Energetic",
@@ -212,7 +240,6 @@ impl Taxonomy {
                 "Gritty",
                 "Soulful",
                 "Dreamy",
-                "Late Night",
                 "Epic",
                 "Playful",
                 "Nostalgic",
@@ -220,24 +247,68 @@ impl Taxonomy {
             .into_iter()
             .map(String::from)
             .collect(),
+            occasions: [
+                "Dinner Party",
+                "Studying",
+                "Working Out",
+                "Walking in the Woods",
+                "Road Trip",
+                "Morning Coffee",
+                "Hosting / Hangout",
+                "Rainy Day",
+                "Focused Work",
+                "Unwinding",
+                "Late Night",
+                "Children's Gathering",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
         }
+    }
+
+    /// Backwards-compatible alias kept for existing callers/tests.
+    pub fn default_v1() -> Self {
+        Self::default_v2()
     }
 
     pub fn file(config_dir: &Path) -> PathBuf {
         config_dir.join("ai-taxonomy.json")
     }
 
-    /// Loads `<config>/ai-taxonomy.json`, writing the default v1 taxonomy if absent.
+    /// Upgrades a loaded v1 taxonomy in place to v2 while preserving any user
+    /// edits to genres, subgenres, or moods. Returns true if upgraded.
+    pub fn upgrade_to_v2(&mut self) -> bool {
+        if self.version != "v1" {
+            return false;
+        }
+        let def = Self::default_v2();
+        self.version = "v2".to_string();
+        if self.cross_cutting_subgenres.is_empty() {
+            self.cross_cutting_subgenres = def.cross_cutting_subgenres;
+        }
+        // Move "Late Night" out of moods (emotional tone) into occasions (setting).
+        self.moods.retain(|m| !m.eq_ignore_ascii_case("Late Night"));
+        if self.occasions.is_empty() {
+            self.occasions = def.occasions;
+        }
+        true
+    }
+
+    /// Loads `<config>/ai-taxonomy.json`, upgrading v1 to v2 or writing v2 defaults if absent.
     pub fn load(config_dir: &Path) -> Self {
         let f = Self::file(config_dir);
         if let Ok(bytes) = std::fs::read(&f) {
-            if let Ok(t) = serde_json::from_slice::<Taxonomy>(&bytes) {
+            if let Ok(mut t) = serde_json::from_slice::<Taxonomy>(&bytes) {
                 if !t.broad_genres.is_empty() && !t.moods.is_empty() {
+                    if t.upgrade_to_v2() {
+                        let _ = t.save(config_dir);
+                    }
                     return t;
                 }
             }
         }
-        let t = Self::default_v1();
+        let t = Self::default_v2();
         let _ = t.save(config_dir);
         t
     }
@@ -256,7 +327,11 @@ impl Taxonomy {
     }
 
     pub fn all_subgenres(&self) -> Vec<&str> {
-        self.broad_genres.iter().flat_map(|b| b.subgenres.iter().map(String::as_str)).collect()
+        self.broad_genres
+            .iter()
+            .flat_map(|b| b.subgenres.iter().map(String::as_str))
+            .chain(self.cross_cutting_subgenres.iter().map(String::as_str))
+            .collect()
     }
 
     pub fn subgenres_for(&self, broad: &str) -> Vec<&str> {
@@ -269,7 +344,10 @@ impl Taxonomy {
 
     pub fn canonical_broad<'a>(&'a self, s: &str) -> Option<&'a str> {
         let q = norm(s);
-        self.broad_genres.iter().find(|b| norm(&b.name) == q).map(|b| b.name.as_str())
+        self.broad_genres
+            .iter()
+            .find(|b| norm(&b.name) == q)
+            .map(|b| b.name.as_str())
     }
 
     pub fn canonical_subgenre<'a>(&'a self, s: &str) -> Option<&'a str> {
@@ -277,6 +355,7 @@ impl Taxonomy {
         self.broad_genres
             .iter()
             .flat_map(|b| b.subgenres.iter())
+            .chain(self.cross_cutting_subgenres.iter())
             .find(|sub| norm(sub) == q)
             .map(String::as_str)
     }
@@ -286,6 +365,47 @@ impl Taxonomy {
         self.moods.iter().find(|m| norm(m) == q).map(String::as_str)
     }
 
+    pub fn canonical_occasion<'a>(&'a self, s: &str) -> Option<&'a str> {
+        let q = norm(s);
+        self.occasions.iter().find(|o| norm(o) == q).map(String::as_str)
+    }
+
+    pub fn canonical_energy(s: &str) -> Option<&'static str> {
+        match norm(s).as_str() {
+            "low" => Some("Low"),
+            "medium" | "med" | "mid" => Some("Medium"),
+            "high" => Some("High"),
+            _ => None,
+        }
+    }
+
+    pub fn canonical_tempo(s: &str) -> Option<&'static str> {
+        match norm(s).as_str() {
+            "slow" => Some("Slow"),
+            "mid" | "medium" | "moderate" => Some("Mid"),
+            "fast" => Some("Fast"),
+            _ => None,
+        }
+    }
+
+    pub fn canonical_vocal(s: &str) -> Option<&'static str> {
+        match norm(s).as_str() {
+            "vocal" | "vocals" => Some("Vocal"),
+            "instrumental" => Some("Instrumental"),
+            "spoken" | "spoken word" => Some("Spoken"),
+            _ => None,
+        }
+    }
+
+    pub fn canonical_familiarity(s: &str) -> Option<&'static str> {
+        match norm(s).replace('-', " ").as_str() {
+            "hit" | "single" | "classic hit" => Some("Hit"),
+            "album cut" | "album track" | "albumcut" => Some("Album cut"),
+            "deep cut" | "deep track" | "deepcut" => Some("Deep cut"),
+            _ => None,
+        }
+    }
+
     /// Formats the allowed taxonomy cleanly for an AI prompt.
     pub fn prompt_block(&self) -> String {
         let mut out = String::new();
@@ -293,19 +413,48 @@ impl Taxonomy {
         for bg in &self.broad_genres {
             out.push_str(&format!("- **{}**: {}\n", bg.name, bg.subgenres.join(", ")));
         }
-        out.push_str("\n### Allowed Moods\n");
+        if !self.cross_cutting_subgenres.is_empty() {
+            out.push_str("\n### Cross-Cutting Subgenres (may be added to ANY Broad Genre)\n");
+            out.push_str(&self.cross_cutting_subgenres.join(", "));
+            out.push('\n');
+        }
+        out.push_str("\n### Allowed Moods (emotional tone, 1–3 per song)\n");
         out.push_str(&self.moods.join(", "));
         out.push('\n');
+        if !self.occasions.is_empty() {
+            out.push_str("\n### Allowed Occasions (activity/setting, 0–2 per song)\n");
+            out.push_str(&self.occasions.join(", "));
+            out.push('\n');
+        }
+        out.push_str(
+            "\n### Fixed Per-Song Attributes\n\
+             - **energy**: `Low`, `Medium`, `High`\n\
+             - **tempo**: `Slow`, `Mid`, `Fast`\n\
+             - **vocal**: `Vocal`, `Instrumental`, `Spoken`\n\
+             - **familiarity**: `Hit`, `Album cut`, `Deep cut`\n",
+        );
         out
     }
 }
 
-// ---------------------------------------------------------------- album IDs & pending store
+// ---------------------------------------------------------------- IDs & pending store
 
 /// Compact 8-hex-char ID for an album (avoids control chars in `Album::key` when
 /// sending to an AI).
 pub fn album_id(album_key: &str) -> String {
     format!("{:x}", md5::compute(album_key.as_bytes()))[..8].to_string()
+}
+
+/// Compact 8-hex-char ID for a song on an album, deterministic across local and
+/// music-server copies of the same recording.
+pub fn song_id(album_key: &str, song: &crate::library::Song) -> String {
+    let key = format!(
+        "{album_key}\0{}\0{}\0{}",
+        song.disc.unwrap_or(1),
+        song.track.unwrap_or(0),
+        norm(&song.title)
+    );
+    format!("{:x}", md5::compute(key.as_bytes()))[..8].to_string()
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -334,6 +483,130 @@ impl Confidence {
     }
 }
 
+/// Per-song v2 classification inside an album [`Proposal`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SongProposal {
+    pub song_id: String,
+    #[serde(default)]
+    pub disc: Option<u32>,
+    #[serde(default)]
+    pub track: Option<u32>,
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    /// Optional per-song genre override (for compilations, soundtracks, or genre outliers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broad_genre: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subgenres: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub christmas: Option<bool>,
+    #[serde(default)]
+    pub moods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tempo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vocal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub familiarity: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub occasions: Vec<String>,
+    /// Original recording year when different from the album's release year.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_year: Option<u16>,
+    pub confidence: Confidence,
+    #[serde(default)]
+    pub ai_note: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub flagged: bool,
+    #[serde(default)]
+    pub user_note: String,
+}
+
+impl SongProposal {
+    pub fn revalidate(&mut self, tax: &Taxonomy) {
+        self.warnings.clear();
+        if let Some(bg) = &mut self.broad_genre {
+            let trimmed = bg.trim();
+            if trimmed.is_empty() {
+                self.broad_genre = None;
+            } else if let Some(c) = tax.canonical_broad(trimmed) {
+                *bg = c.to_string();
+            } else {
+                self.warnings.push(format!("song broad genre \"{trimmed}\" is not in taxonomy"));
+            }
+        }
+        for sub in &mut self.subgenres {
+            if let Some(c) = tax.canonical_subgenre(sub) {
+                *sub = c.to_string();
+            } else if !sub.trim().is_empty() {
+                self.warnings.push(format!("song subgenre \"{}\" is not in taxonomy", sub.trim()));
+            }
+        }
+        // Normalize "Christmas" appearing in song subgenres into the christmas flag too.
+        if self.subgenres.iter().any(|s| s.eq_ignore_ascii_case("Christmas")) {
+            self.christmas = Some(true);
+            self.subgenres.retain(|s| !s.eq_ignore_ascii_case("Christmas"));
+        }
+        for m in &mut self.moods {
+            if let Some(c) = tax.canonical_mood(m) {
+                *m = c.to_string();
+            } else if !m.trim().is_empty() {
+                self.warnings.push(format!("mood \"{}\" is not in taxonomy", m.trim()));
+            }
+        }
+        for o in &mut self.occasions {
+            if let Some(c) = tax.canonical_occasion(o) {
+                *o = c.to_string();
+            } else if !o.trim().is_empty() {
+                self.warnings.push(format!("occasion \"{}\" is not in taxonomy", o.trim()));
+            }
+        }
+        if let Some(e) = &mut self.energy {
+            if let Some(c) = Taxonomy::canonical_energy(e) {
+                *e = c.to_string();
+            } else if !e.trim().is_empty() {
+                self.warnings.push(format!("energy \"{}\" must be Low/Medium/High", e.trim()));
+            }
+        }
+        if let Some(t) = &mut self.tempo {
+            if let Some(c) = Taxonomy::canonical_tempo(t) {
+                *t = c.to_string();
+            } else if !t.trim().is_empty() {
+                self.warnings.push(format!("tempo \"{}\" must be Slow/Mid/Fast", t.trim()));
+            }
+        }
+        if let Some(v) = &mut self.vocal {
+            if let Some(c) = Taxonomy::canonical_vocal(v) {
+                *v = c.to_string();
+            } else if !v.trim().is_empty() {
+                self.warnings.push(format!("vocal \"{}\" must be Vocal/Instrumental/Spoken", v.trim()));
+            }
+        }
+        if let Some(f) = &mut self.familiarity {
+            if let Some(c) = Taxonomy::canonical_familiarity(f) {
+                *f = c.to_string();
+            } else if !f.trim().is_empty() {
+                self.warnings.push(format!("familiarity \"{}\" must be Hit/Album cut/Deep cut", f.trim()));
+            }
+        }
+        if let Some(y) = self.song_year {
+            if !(1000..=9999).contains(&y) {
+                self.warnings.push(format!("song_year {y} out of range"));
+                self.song_year = None;
+            }
+        }
+    }
+
+    pub fn needs_attention(&self) -> bool {
+        self.flagged || self.confidence != Confidence::High || !self.warnings.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Proposal {
     pub album_id: String,
@@ -348,8 +621,15 @@ pub struct Proposal {
     pub broad_genre: String,
     #[serde(default)]
     pub subgenres: Vec<String>,
+    /// True when the album itself is Christmas music (cross-cutting subgenre).
+    #[serde(default)]
+    pub christmas: bool,
+    /// Album-level fallback moods (used when `songs` is empty, e.g. legacy v1).
     #[serde(default)]
     pub moods: Vec<String>,
+    /// Per-song v2 proposals (empty only for legacy v1 imports).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub songs: Vec<SongProposal>,
     pub confidence: Confidence,
     #[serde(default)]
     pub ai_note: String,
@@ -365,22 +645,42 @@ pub struct Proposal {
 }
 
 impl Proposal {
-    /// Final `GENRE` list written to files: broad genre first, then distinct subgenres.
+    /// Album-level `GENRE` list: broad genre first, then distinct subgenres,
+    /// plus cross-cutting `"Christmas"` when marked.
     pub fn final_genres(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        if !self.broad_genre.trim().is_empty() {
-            out.push(self.broad_genre.trim().to_string());
-        }
-        for s in &self.subgenres {
-            let t = s.trim();
-            if !t.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-                out.push(t.to_string());
-            }
-        }
-        out
+        compose_genres(&self.broad_genre, &self.subgenres, self.christmas)
     }
 
-    /// Recomputes out-of-taxonomy warnings after an inline edit.
+    /// Computes the full `SongAiTags` to write to a specific song on this album,
+    /// inheriting album Genre/Subgenre/Christmas unless overridden on the song.
+    pub fn effective_song_tags(&self, song: &SongProposal, version: &str) -> SongAiTags {
+        let broad = song
+            .broad_genre
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.broad_genre);
+        let subs: &[String] = if song.broad_genre.is_some() || !song.subgenres.is_empty() {
+            &song.subgenres
+        } else {
+            &self.subgenres
+        };
+        let is_xmas = song.christmas.unwrap_or(self.christmas);
+        let genres = compose_genres(broad, subs, is_xmas);
+        let moods = if !song.moods.is_empty() { song.moods.clone() } else { self.moods.clone() };
+        SongAiTags {
+            genres,
+            moods,
+            energy: song.energy.clone(),
+            tempo: song.tempo.clone(),
+            vocal: song.vocal.clone(),
+            familiarity: song.familiarity.clone(),
+            occasions: song.occasions.clone(),
+            song_year: song.song_year,
+            ai_enriched: Some(version.to_string()),
+        }
+    }
+
+    /// Recomputes out-of-taxonomy warnings after an import or inline edit.
     pub fn revalidate(&mut self, tax: &Taxonomy) {
         self.warnings.clear();
         if self.broad_genre.trim().is_empty() {
@@ -388,27 +688,74 @@ impl Proposal {
         } else if let Some(c) = tax.canonical_broad(&self.broad_genre) {
             self.broad_genre = c.to_string();
         } else {
-            self.warnings.push(format!("broad genre \"{}\" is not in taxonomy", self.broad_genre));
+            self.warnings.push(format!(
+                "broad genre \"{}\" is not in taxonomy",
+                self.broad_genre
+            ));
         }
         for sub in &mut self.subgenres {
             if let Some(c) = tax.canonical_subgenre(sub) {
                 *sub = c.to_string();
             } else if !sub.trim().is_empty() {
-                self.warnings.push(format!("subgenre \"{}\" is not in taxonomy", sub.trim()));
+                self.warnings
+                    .push(format!("subgenre \"{}\" is not in taxonomy", sub.trim()));
             }
+        }
+        if self.subgenres.iter().any(|s| s.eq_ignore_ascii_case("Christmas")) {
+            self.christmas = true;
+            self.subgenres.retain(|s| !s.eq_ignore_ascii_case("Christmas"));
         }
         for m in &mut self.moods {
             if let Some(c) = tax.canonical_mood(m) {
                 *m = c.to_string();
             } else if !m.trim().is_empty() {
-                self.warnings.push(format!("mood \"{}\" is not in taxonomy", m.trim()));
+                self.warnings
+                    .push(format!("mood \"{}\" is not in taxonomy", m.trim()));
             }
+        }
+        for s in &mut self.songs {
+            s.revalidate(tax);
         }
     }
 
-    pub fn needs_attention(&self) -> bool {
-        self.flagged || self.confidence != Confidence::High || !self.warnings.is_empty()
+    pub fn has_any_flag(&self) -> bool {
+        self.flagged || self.songs.iter().any(|s| s.flagged)
     }
+
+    pub fn total_warnings(&self) -> usize {
+        self.warnings.len() + self.songs.iter().map(|s| s.warnings.len()).sum::<usize>()
+    }
+
+    /// True when the album and every song in it are High confidence, unflagged,
+    /// and free of taxonomy warnings (eligible for exception-based auto-apply).
+    pub fn is_high_confidence_clean(&self) -> bool {
+        !self.flagged
+            && self.confidence == Confidence::High
+            && self.warnings.is_empty()
+            && self.songs.iter().all(|s| !s.needs_attention())
+    }
+
+    pub fn needs_attention(&self) -> bool {
+        !self.is_high_confidence_clean()
+    }
+}
+
+fn compose_genres(broad: &str, subs: &[String], christmas: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let b = broad.trim();
+    if !b.is_empty() {
+        out.push(b.to_string());
+    }
+    for s in subs {
+        let t = s.trim();
+        if !t.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    }
+    if christmas && !out.iter().any(|x| x.eq_ignore_ascii_case("Christmas")) {
+        out.push("Christmas".to_string());
+    }
+    out
 }
 
 /// Persistent review queue saved in `<config>/ai-enrich/pending.json`.
@@ -451,30 +798,50 @@ impl PendingStore {
     }
 }
 
-// ---------------------------------------------------------------- stats & export
+// ---------------------------------------------------------------- stats, chunking & export
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EnrichStats {
     pub total_albums: usize,
     pub enriched_current: usize,
+    pub enriched_older: usize,
+    pub total_songs: usize,
+    pub songs_enriched_current: usize,
+    pub songs_enriched_older: usize,
     pub pending_review: usize,
     pub remaining_to_export: usize,
+    pub remaining_songs: usize,
     pub flagged: usize,
 }
 
 pub fn stats(lib: &Library, tax: &Taxonomy, pending: &PendingStore) -> EnrichStats {
     let mut s = EnrichStats {
         total_albums: lib.albums.len(),
+        total_songs: lib.songs.len(),
         pending_review: pending.items.len(),
-        flagged: pending.items.values().filter(|p| p.flagged).count(),
+        flagged: pending.items.values().filter(|p| p.has_any_flag()).count(),
         ..Default::default()
     };
+    for song in &lib.songs {
+        match song.ai_enriched.as_deref() {
+            Some(v) if v == tax.version => s.songs_enriched_current += 1,
+            Some(_) => s.songs_enriched_older += 1,
+            None => {}
+        }
+    }
     for a in &lib.albums {
         let id = album_id(&a.key);
-        if a.ai_enriched.as_deref() == Some(tax.version.as_str()) {
-            s.enriched_current += 1;
-        } else if !pending.items.contains_key(&id) {
-            s.remaining_to_export += 1;
+        match a.ai_enriched.as_deref() {
+            Some(v) if v == tax.version => s.enriched_current += 1,
+            other => {
+                if other.is_some() {
+                    s.enriched_older += 1;
+                }
+                if !pending.items.contains_key(&id) {
+                    s.remaining_to_export += 1;
+                    s.remaining_songs += a.songs.len();
+                }
+            }
         }
     }
     s
@@ -503,46 +870,170 @@ impl Default for ExportOptions {
 pub struct ExportBatch {
     pub prompt: String,
     pub album_ids: Vec<String>,
+    pub song_count: usize,
     pub total_candidates: usize,
     pub remaining_after: usize,
 }
 
 fn is_compilation_artist(artist: &str) -> bool {
     let a = norm(artist);
-    a.is_empty() || a == "various artists" || a == "various" || a == "soundtrack" || a == "compilations"
+    a.is_empty()
+        || a == "various artists"
+        || a == "various"
+        || a == "soundtrack"
+        || a == "compilations"
 }
 
-fn sample_tracks(lib: &Library, a: &Album, limit: usize) -> Vec<String> {
-    a.songs
+/// Returns candidate albums for enrichment (skipping already-current and/or pending albums).
+pub fn candidate_albums<'a>(
+    lib: &'a Library,
+    tax: &Taxonomy,
+    pending: &PendingStore,
+    include_enriched: bool,
+    include_pending: bool,
+) -> Vec<&'a Album> {
+    lib.albums
         .iter()
-        .take(limit)
-        .map(|&i| {
-            let s = &lib.songs[i];
-            if !s.artist.is_empty() && norm(&s.artist) != norm(&a.artist) {
-                format!("{} — {}", s.artist, s.title)
-            } else {
-                s.title.clone()
-            }
+        .filter(|a| {
+            let id = album_id(&a.key);
+            let enriched = a.ai_enriched.as_deref() == Some(tax.version.as_str());
+            (include_enriched || !enriched) && (include_pending || !pending.items.contains_key(&id))
         })
         .collect()
 }
 
-/// Builds a self-contained prompt for the next chunk of unenriched albums.
+/// Packs albums into API-friendly chunks (at most `max_albums` albums and
+/// `max_songs` songs per chunk; a single huge box set gets its own chunk).
+pub fn chunk_albums<'a>(albums: &[&'a Album], max_albums: usize, max_songs: usize) -> Vec<Vec<&'a Album>> {
+    let max_albums = max_albums.max(1);
+    let max_songs = max_songs.max(1);
+    let mut chunks: Vec<Vec<&'a Album>> = Vec::new();
+    let mut cur: Vec<&'a Album> = Vec::new();
+    let mut cur_songs = 0usize;
+    for &a in albums {
+        let n = a.songs.len();
+        if !cur.is_empty() && (cur.len() >= max_albums || cur_songs + n > max_songs) {
+            chunks.push(std::mem::take(&mut cur));
+            cur_songs = 0;
+        }
+        cur.push(a);
+        cur_songs += n;
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+/// Static system prompt containing the v2 taxonomy, classification rules, and
+/// JSON output schema (ideal for provider prompt caching across chunks).
+pub fn system_prompt(tax: &Taxonomy) -> String {
+    let mut prompt = String::new();
+    prompt.push_str("# LocalBeat Song-Level Genre, Mood & Attribute Enrichment (v2)\n\n");
+    prompt.push_str(
+        "Classify each album and EVERY song on it so the user can explore forgotten deep cuts, \
+         shuffle by mood or occasion, and build AI playlists.\n\n",
+    );
+    prompt.push_str(&tax.prompt_block());
+    prompt.push_str(
+        "\n### Rules\n\
+         1. **STRICT VOCABULARY**: Every `broad_genre`, `subgenres` entry, `moods` entry, `occasions` entry, and fixed attribute MUST be copied verbatim from the allowed lists above. Never invent new labels and never place a Mood (such as `Acoustic`) into `subgenres`.\n\
+         2. For each album, pick **exactly 1 `broad_genre`** and **1–2 `subgenres`** from the allowed lists. Set `\"christmas\": true` if the whole album is Christmas music.\n\
+         3. For **every song** in `songs`, preserve its exact `id` and classify:\n\
+            - `moods`: **1–3** emotional moods from Allowed Moods (reflecting that specific song, not just the album average).\n\
+            - `energy`: `Low`, `Medium`, or `High`.\n\
+            - `tempo`: `Slow`, `Mid`, or `Fast`.\n\
+            - `vocal`: `Vocal`, `Instrumental`, or `Spoken`.\n\
+            - `familiarity`: `Hit` (major single / signature song), `Album cut` (well-known album track), or `Deep cut` (lesser-known track).\n\
+            - `occasions`: **0–2** settings/activities from Allowed Occasions that genuinely fit the song.\n\
+            - Optional per-song overrides (omit or set null unless needed): `broad_genre`, `subgenres`, `christmas` (for compilations, soundtracks, or genuine genre-outlier / Christmas tracks on a regular album), and `song_year` (4-digit original recording year ONLY when it differs from the album year, e.g. compilations or greatest hits).\n\
+         4. Set `confidence` (`\"high\"`, `\"medium\"`, or `\"low\"`) on both the album and each song. Use `\"medium\"` or `\"low\"` (with a short `note`) whenever a track is obscure or ambiguous.\n\
+         5. Return **only** a valid JSON object matching this exact schema:\n\n\
+         ```json\n\
+         {\n\
+           \"albums\": [\n\
+             {\n\
+               \"id\": \"a1b2c3d4\",\n\
+               \"broad_genre\": \"Rock\",\n\
+               \"subgenres\": [\"Classic Rock\", \"Blues Rock\"],\n\
+               \"christmas\": false,\n\
+               \"confidence\": \"high\",\n\
+               \"note\": \"\",\n\
+               \"songs\": [\n\
+                 {\n\
+                   \"id\": \"9f8e7d6c\",\n\
+                   \"moods\": [\"Driving\", \"Gritty\"],\n\
+                   \"energy\": \"High\",\n\
+                   \"tempo\": \"Fast\",\n\
+                   \"vocal\": \"Vocal\",\n\
+                   \"familiarity\": \"Hit\",\n\
+                   \"occasions\": [\"Road Trip\", \"Working Out\"],\n\
+                   \"confidence\": \"high\",\n\
+                   \"note\": \"\"\n\
+                 }\n\
+               ]\n\
+             }\n\
+           ]\n\
+         }\n\
+         ```\n",
+    );
+    prompt
+}
+
+/// User prompt payload for one chunk of albums (with full tracklists and song IDs).
+pub fn user_prompt_for_albums(lib: &Library, albums: &[&Album]) -> String {
+    let rows: Vec<Value> = albums
+        .iter()
+        .map(|a| {
+            let songs: Vec<Value> = a
+                .songs
+                .iter()
+                .map(|&idx| {
+                    let s = &lib.songs[idx];
+                    let mut o = json!({
+                        "id": song_id(&a.key, s),
+                        "title": s.title,
+                    });
+                    if let Some(d) = s.disc.filter(|&d| d > 1 || a.discs > 1) {
+                        o["disc"] = json!(d);
+                    }
+                    if let Some(t) = s.track {
+                        o["track"] = json!(t);
+                    }
+                    if !s.artist.is_empty() && norm(&s.artist) != norm(&a.artist) {
+                        o["artist"] = json!(s.artist);
+                    }
+                    o
+                })
+                .collect();
+            let mut ao = json!({
+                "id": album_id(&a.key),
+                "artist": a.artist,
+                "album": a.title,
+                "year": a.year,
+                "existing_genres": a.genres,
+                "songs": songs,
+            });
+            if is_compilation_artist(&a.artist) {
+                ao["compilation"] = json!(true);
+            }
+            ao
+        })
+        .collect();
+    format!(
+        "Classify the following albums and every song in each album. Return ONLY the JSON object.\n\n```json\n{}\n```\n",
+        serde_json::to_string_pretty(&rows).unwrap_or_default()
+    )
+}
+
+/// Builds a self-contained prompt (system + user) for manual copy/paste fallback.
 pub fn export_batch_prompt(
     lib: &Library,
     tax: &Taxonomy,
     pending: &PendingStore,
     opts: &ExportOptions,
 ) -> Option<ExportBatch> {
-    let candidates: Vec<&Album> = lib
-        .albums
-        .iter()
-        .filter(|a| {
-            let id = album_id(&a.key);
-            let enriched = a.ai_enriched.as_deref() == Some(tax.version.as_str());
-            (opts.include_enriched || !enriched) && (opts.include_pending || !pending.items.contains_key(&id))
-        })
-        .collect();
+    let candidates = candidate_albums(lib, tax, pending, opts.include_enriched, opts.include_pending);
     if candidates.is_empty() {
         return None;
     }
@@ -550,98 +1041,55 @@ pub fn export_batch_prompt(
     let take = opts.batch_size.max(1).min(total_candidates);
     let chosen = &candidates[..take];
     let album_ids: Vec<String> = chosen.iter().map(|a| album_id(&a.key)).collect();
+    let song_count: usize = chosen.iter().map(|a| a.songs.len()).sum();
 
-    let mut prompt = String::new();
-    prompt.push_str("# LocalBeat Genre & Mood Enrichment\n\n");
-    prompt.push_str(
-        "Classify each music album below so I can browse my personal library by specific subgenre and mood \
-         (for example, 10,000 Maniacs should be `Alternative & Indie` / `Jangle Pop` / `Introspective`, \
-         not lumped under generic `Rock` with Guns N' Roses `Rock` / `Hard Rock` / `Energetic`).\n\n",
-    );
-    prompt.push_str(&tax.prompt_block());
-    prompt.push_str(
-        "\n### Rules\n\
-         1. Pick **exactly 1 `broad_genre`** from the Allowed Broad Genres list.\n\
-         2. Pick **1–2 `subgenres`** from the Allowed Subgenres list (matching the album's actual era/sound, not just the artist's average).\n\
-         3. Pick **1–3 `moods`** from the Allowed Moods list.\n\
-         4. Set `confidence` to `\"high\"`, `\"medium\"`, or `\"low\"`. Use `\"low\"` or `\"medium\"` (with a short `note`) whenever an album is obscure, mixed-genre, or ambiguous.\n\
-         5. Preserve every album's exact `id`.\n\
-         6. Return **only** a JSON object in a ```json code block matching this exact schema:\n\n\
-         ```json\n\
-         {\n\
-           \"albums\": [\n\
-             {\n\
-               \"id\": \"a1b2c3d4\",\n\
-               \"broad_genre\": \"Alternative & Indie\",\n\
-               \"subgenres\": [\"Jangle Pop\", \"College Rock\"],\n\
-               \"moods\": [\"Introspective\", \"Melancholy\", \"Acoustic\"],\n\
-               \"confidence\": \"high\",\n\
-               \"note\": \"\"\n\
-             }\n\
-           ]\n\
-         }\n\
-         ```\n\n\
-         ### Albums to classify\n\n\
-         ```json\n",
-    );
-    let rows: Vec<Value> = chosen
-        .iter()
-        .map(|a| {
-            let mut o = json!({
-                "id": album_id(&a.key),
-                "artist": a.artist,
-                "album": a.title,
-                "year": a.year,
-                "existing_genres": a.genres,
-            });
-            if is_compilation_artist(&a.artist) || a.genres.is_empty() {
-                let tracks = sample_tracks(lib, a, 10);
-                if !tracks.is_empty() {
-                    o["sample_tracks"] = json!(tracks);
-                }
-            }
-            o
-        })
-        .collect();
-    prompt.push_str(&serde_json::to_string_pretty(&rows).unwrap_or_default());
-    prompt.push_str("\n```\n");
+    let mut prompt = system_prompt(tax);
+    prompt.push_str("\n### Albums & Songs to Classify\n\n");
+    prompt.push_str(&user_prompt_for_albums(lib, chosen));
 
     Some(ExportBatch {
         prompt,
         album_ids,
+        song_count,
         total_candidates,
         remaining_after: total_candidates - take,
     })
 }
 
-/// Builds a focused follow-up discussion prompt for albums the user flagged as
-/// questionable, including full tracklists, previous AI guesses, and user notes.
-pub fn export_followup_prompt(lib: &Library, tax: &Taxonomy, pending: &PendingStore) -> Option<(String, usize)> {
-    let flagged: Vec<&Proposal> = pending.items.values().filter(|p| p.flagged).collect();
+/// Builds a focused follow-up discussion prompt for albums/songs flagged as
+/// questionable, including track details, previous AI guesses, and user notes.
+pub fn export_followup_prompt(
+    lib: &Library,
+    tax: &Taxonomy,
+    pending: &PendingStore,
+) -> Option<(String, usize)> {
+    let flagged: Vec<&Proposal> = pending.items.values().filter(|p| p.has_any_flag()).collect();
     if flagged.is_empty() {
         return None;
     }
     let by_key: HashMap<&str, &Album> = lib.albums.iter().map(|a| (a.key.as_str(), a)).collect();
 
     let mut prompt = String::new();
-    prompt.push_str("# LocalBeat Genre & Mood Follow-Up Discussion\n\n");
+    prompt.push_str("# LocalBeat Song-Level Genre, Mood & Attribute Follow-Up\n\n");
     prompt.push_str(
-        "These albums from my library had questionable or ambiguous genre/mood labels. \
-         Let's nail down the best classification for each one. \
-         Please briefly explain your reasoning for each album, and include an updated ```json code block \
-         (same schema as before, keeping each `id`) that I can import straight back into LocalBeat Studio.\n\n",
+        "These albums/songs had questionable or ambiguous labels. Please briefly explain your reasoning \
+         and include an updated ```json code block (v2 schema, keeping every album and song `id`) \
+         that I can import straight back into LocalBeat Studio.\n\n",
     );
     prompt.push_str(&tax.prompt_block());
-    prompt.push_str("\n### Questionable albums\n\n");
+    prompt.push_str("\n### Questionable items\n\n");
 
     for p in &flagged {
         let yr = p.year.map(|y| format!(" ({y})")).unwrap_or_default();
-        prompt.push_str(&format!("#### {} — {}{} [`id`: `{}`]\n", p.artist, p.album, yr, p.album_id));
         prompt.push_str(&format!(
-            "- **Previous proposal**: Broad: `{}` · Subgenres: `{}` · Moods: `{}` (confidence: {})\n",
+            "#### {} — {}{} [`id`: `{}`]\n",
+            p.artist, p.album, yr, p.album_id
+        ));
+        prompt.push_str(&format!(
+            "- **Previous album proposal**: Genre: `{}` · Subgenres: `{}`{} (confidence: {})\n",
             p.broad_genre,
             p.subgenres.join(", "),
-            p.moods.join(", "),
+            if p.christmas { " · Christmas" } else { "" },
             p.confidence.label()
         ));
         if !p.ai_note.trim().is_empty() {
@@ -651,13 +1099,39 @@ pub fn export_followup_prompt(lib: &Library, tax: &Taxonomy, pending: &PendingSt
             prompt.push_str(&format!("- **My note**: {}\n", p.user_note.trim()));
         }
         if !p.old_genres.is_empty() {
-            prompt.push_str(&format!("- **Existing file genres**: {}\n", p.old_genres.join(", ")));
+            prompt.push_str(&format!(
+                "- **Existing file genres**: {}\n",
+                p.old_genres.join(", ")
+            ));
         }
-        if let Some(a) = by_key.get(p.album_key.as_str()) {
-            let tracks = sample_tracks(lib, a, 30);
-            if !tracks.is_empty() {
-                prompt.push_str("- **Tracks**: ");
-                prompt.push_str(&tracks.join(" / "));
+        if !p.songs.is_empty() {
+            prompt.push_str("- **Songs**:\n");
+            for sp in &p.songs {
+                if !p.flagged && !sp.flagged && sp.warnings.is_empty() {
+                    continue;
+                }
+                let trk = sp.track.map(|t| format!("{t:02}. ")).unwrap_or_default();
+                prompt.push_str(&format!(
+                    "  - {trk}{} [`id`: `{}`]: moods=[{}], energy={}, tempo={}, vocal={}, fam={}, occasions=[{}] ({})\n",
+                    sp.title,
+                    sp.song_id,
+                    sp.moods.join(", "),
+                    sp.energy.as_deref().unwrap_or("?"),
+                    sp.tempo.as_deref().unwrap_or("?"),
+                    sp.vocal.as_deref().unwrap_or("?"),
+                    sp.familiarity.as_deref().unwrap_or("?"),
+                    sp.occasions.join(", "),
+                    sp.confidence.label()
+                ));
+                if !sp.user_note.trim().is_empty() {
+                    prompt.push_str(&format!("    - My note: {}\n", sp.user_note.trim()));
+                }
+            }
+        } else if let Some(a) = by_key.get(p.album_key.as_str()) {
+            let titles: Vec<String> = a.songs.iter().take(30).map(|&i| lib.songs[i].title.clone()).collect();
+            if !titles.is_empty() {
+                prompt.push_str("- **Songs**: ");
+                prompt.push_str(&titles.join(" / "));
                 prompt.push('\n');
             }
         }
@@ -666,7 +1140,7 @@ pub fn export_followup_prompt(lib: &Library, tax: &Taxonomy, pending: &PendingSt
     prompt.push_str(
         "### Output JSON schema (after your brief notes)\n\
          ```json\n\
-         {\"albums\": [{\"id\": \"...\", \"broad_genre\": \"...\", \"subgenres\": [...], \"moods\": [...], \"confidence\": \"high\", \"note\": \"...\"}]}\n\
+         {\"albums\": [{\"id\": \"...\", \"broad_genre\": \"...\", \"subgenres\": [...], \"christmas\": false, \"confidence\": \"high\", \"note\": \"\", \"songs\": [{\"id\": \"...\", \"moods\": [...], \"energy\": \"Medium\", \"tempo\": \"Mid\", \"vocal\": \"Vocal\", \"familiarity\": \"Album cut\", \"occasions\": [...], \"confidence\": \"high\", \"note\": \"\"}]}]}\n\
          ```\n",
     );
     Some((prompt, flagged.len()))
@@ -677,6 +1151,38 @@ pub fn export_followup_prompt(lib: &Library, tax: &Taxonomy, pending: &PendingSt
 #[derive(Debug, Deserialize)]
 struct RawResponse {
     albums: Vec<RawAlbum>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSong {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    broad_genre: Option<String>,
+    #[serde(default)]
+    subgenres: Vec<String>,
+    #[serde(default)]
+    christmas: Option<bool>,
+    #[serde(default)]
+    moods: Vec<String>,
+    #[serde(default)]
+    energy: Option<String>,
+    #[serde(default)]
+    tempo: Option<String>,
+    #[serde(default)]
+    vocal: Option<String>,
+    #[serde(default)]
+    familiarity: Option<String>,
+    #[serde(default)]
+    occasions: Vec<String>,
+    #[serde(default)]
+    song_year: Option<u16>,
+    #[serde(default)]
+    confidence: String,
+    #[serde(default)]
+    note: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -692,7 +1198,11 @@ struct RawAlbum {
     #[serde(default)]
     subgenres: Vec<String>,
     #[serde(default)]
+    christmas: bool,
+    #[serde(default)]
     moods: Vec<String>,
+    #[serde(default)]
+    songs: Vec<RawSong>,
     #[serde(default)]
     confidence: String,
     #[serde(default)]
@@ -719,14 +1229,13 @@ fn extract_raw_albums(input: &str) -> Result<Vec<RawAlbum>> {
         if let Ok(arr) = serde_json::from_str::<Vec<RawAlbum>>(c) {
             return Ok(arr);
         }
-        // Keep the most useful parse error.
         if let Err(e) = serde_json::from_str::<RawResponse>(c) {
             last_err = Some(e);
         }
     }
     match last_err {
         Some(e) => bail!("couldn't parse AI JSON response: {e}"),
-        None => bail!("no JSON block found in the pasted response"),
+        None => bail!("no JSON block found in the response"),
     }
 }
 
@@ -736,7 +1245,6 @@ fn json_candidates(input: &str) -> Vec<&str> {
     if !trimmed.is_empty() {
         out.push(trimmed);
     }
-    // Fenced blocks (prefer the last one, since follow-up replies often put prose then JSON).
     let mut fenced = Vec::new();
     let mut rest = input;
     while let Some(start) = rest.find("```") {
@@ -752,7 +1260,6 @@ fn json_candidates(input: &str) -> Vec<&str> {
     }
     fenced.reverse();
     out.extend(fenced);
-    // Fallback: outermost {...} or [...] slice.
     if let (Some(a), Some(b)) = (input.find('{'), input.rfind('}')) {
         if a < b {
             out.push(&input[a..=b]);
@@ -766,22 +1273,27 @@ fn json_candidates(input: &str) -> Vec<&str> {
     out
 }
 
-/// Parses an AI response and merges proposals into `pending`.
-pub fn import_response(
+/// Parses an AI reply (v2 song-level or legacy v1 album-level) into validated
+/// [`Proposal`]s without touching `PendingStore`.
+pub fn parse_response(
     text: &str,
     lib: &Library,
     tax: &Taxonomy,
-    pending: &mut PendingStore,
-) -> Result<ImportSummary> {
+) -> Result<(Vec<Proposal>, Vec<String>)> {
     let raw = extract_raw_albums(text)?;
     if raw.is_empty() {
         bail!("the JSON contained 0 albums");
     }
     let by_id: HashMap<String, &Album> = lib.albums.iter().map(|a| (album_id(&a.key), a)).collect();
-    let by_name: HashMap<(String, String), &Album> =
-        lib.albums.iter().map(|a| ((norm(&a.artist), norm(&a.title)), a)).collect();
+    let by_name: HashMap<(String, String), &Album> = lib
+        .albums
+        .iter()
+        .map(|a| ((norm(&a.artist), norm(&a.title)), a))
+        .collect();
 
-    let mut summary = ImportSummary::default();
+    let mut proposals = Vec::new();
+    let mut unmatched = Vec::new();
+
     for r in raw {
         let matched = by_id
             .get(&r.id.trim().to_ascii_lowercase())
@@ -797,13 +1309,94 @@ pub fn import_response(
             } else {
                 r.id.clone()
             };
-            summary.unmatched.push(label);
+            unmatched.push(label);
             continue;
         };
+
         let id = album_id(&album.key);
-        let prev = pending.items.get(&id);
+        let clean_vec = |v: Vec<String>| -> Vec<String> {
+            v.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+        };
+        let album_conf = if r.confidence.trim().is_empty() {
+            Confidence::High
+        } else {
+            Confidence::parse(&r.confidence)
+        };
+
+        // Match returned per-song entries against the album's actual songs.
+        let mut songs_out = Vec::new();
+        if !r.songs.is_empty() {
+            let mut raw_by_id: HashMap<String, &RawSong> = HashMap::new();
+            let mut raw_by_title: HashMap<String, &RawSong> = HashMap::new();
+            for rs in &r.songs {
+                if !rs.id.trim().is_empty() {
+                    raw_by_id.insert(rs.id.trim().to_ascii_lowercase(), rs);
+                }
+                if !rs.title.trim().is_empty() {
+                    raw_by_title.insert(norm(&rs.title), rs);
+                }
+            }
+            for &idx in &album.songs {
+                let s = &lib.songs[idx];
+                let sid = song_id(&album.key, s);
+                if let Some(rs) = raw_by_id.get(&sid).or_else(|| raw_by_title.get(&norm(&s.title))) {
+                    let s_conf = if rs.confidence.trim().is_empty() {
+                        album_conf
+                    } else {
+                        Confidence::parse(&rs.confidence)
+                    };
+                    songs_out.push(SongProposal {
+                        song_id: sid,
+                        disc: s.disc,
+                        track: s.track,
+                        title: s.title.clone(),
+                        artist: s.artist.clone(),
+                        broad_genre: rs.broad_genre.as_deref().and_then(nonempty),
+                        subgenres: clean_vec(rs.subgenres.clone()),
+                        christmas: rs.christmas,
+                        moods: clean_vec(rs.moods.clone()),
+                        energy: rs.energy.as_deref().and_then(nonempty),
+                        tempo: rs.tempo.as_deref().and_then(nonempty),
+                        vocal: rs.vocal.as_deref().and_then(nonempty),
+                        familiarity: rs.familiarity.as_deref().and_then(nonempty),
+                        occasions: clean_vec(rs.occasions.clone()),
+                        song_year: rs.song_year.filter(|&y| (1000..=9999).contains(&y)),
+                        confidence: s_conf,
+                        ai_note: rs.note.trim().to_string(),
+                        warnings: Vec::new(),
+                        flagged: false,
+                        user_note: String::new(),
+                    });
+                } else {
+                    // Missing song in AI response: mark Low confidence with warning so it surfaces in review.
+                    songs_out.push(SongProposal {
+                        song_id: sid,
+                        disc: s.disc,
+                        track: s.track,
+                        title: s.title.clone(),
+                        artist: s.artist.clone(),
+                        broad_genre: None,
+                        subgenres: Vec::new(),
+                        christmas: None,
+                        moods: clean_vec(r.moods.clone()),
+                        energy: None,
+                        tempo: None,
+                        vocal: None,
+                        familiarity: None,
+                        occasions: Vec::new(),
+                        song_year: None,
+                        confidence: Confidence::Low,
+                        ai_note: String::new(),
+                        warnings: vec!["AI response omitted this song".into()],
+                        flagged: false,
+                        user_note: String::new(),
+                    });
+                }
+            }
+        }
+
         let mut p = Proposal {
-            album_id: id.clone(),
+            album_id: id,
             album_key: album.key.clone(),
             artist: album.artist.clone(),
             album: album.title.clone(),
@@ -811,23 +1404,65 @@ pub fn import_response(
             old_genres: album.genres.clone(),
             old_moods: album.moods.clone(),
             broad_genre: r.broad_genre.trim().to_string(),
-            subgenres: r.subgenres.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
-            moods: r.moods.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
-            confidence: Confidence::parse(&r.confidence),
+            subgenres: clean_vec(r.subgenres),
+            christmas: r.christmas,
+            moods: clean_vec(r.moods),
+            songs: songs_out,
+            confidence: album_conf,
             ai_note: r.note.trim().to_string(),
             warnings: Vec::new(),
-            // Re-importing clears `flagged` so the refined result is ready to review/apply.
             flagged: false,
-            user_note: prev.map(|x| x.user_note.clone()).unwrap_or_default(),
+            user_note: String::new(),
         };
+        // Preserve any "omitted song" warnings added above when revalidating.
+        let omitted: Vec<(String, String)> = p
+            .songs
+            .iter()
+            .filter_map(|s| s.warnings.first().map(|w| (s.song_id.clone(), w.clone())))
+            .collect();
         p.revalidate(tax);
-        if !p.warnings.is_empty() {
-            summary.warning_count += 1;
+        for (sid, w) in omitted {
+            if let Some(sp) = p.songs.iter_mut().find(|s| s.song_id == sid) {
+                sp.warnings.push(w);
+            }
         }
-        if prev.is_some() {
+        proposals.push(p);
+    }
+
+    Ok((proposals, unmatched))
+}
+
+/// Parses an AI response and merges proposals into `pending`.
+pub fn import_response(
+    text: &str,
+    lib: &Library,
+    tax: &Taxonomy,
+    pending: &mut PendingStore,
+) -> Result<ImportSummary> {
+    let (proposals, unmatched) = parse_response(text, lib, tax)?;
+    let mut summary = ImportSummary { unmatched, ..Default::default() };
+    for mut p in proposals {
+        let id = p.album_id.clone();
+        if let Some(prev) = pending.items.get(&id) {
+            p.user_note = prev.user_note.clone();
+            // If this is a partial follow-up that only returned flagged songs, merge into previous songs.
+            if !p.songs.is_empty() && !prev.songs.is_empty() {
+                for sp in &mut p.songs {
+                    if let Some(old_sp) = prev.songs.iter().find(|x| x.song_id == sp.song_id) {
+                        if sp.warnings.iter().any(|w| w.contains("omitted")) {
+                            *sp = old_sp.clone();
+                        } else {
+                            sp.user_note = old_sp.user_note.clone();
+                        }
+                    }
+                }
+            }
             summary.updated += 1;
         } else {
             summary.added += 1;
+        }
+        if p.total_warnings() > 0 {
+            summary.warning_count += 1;
         }
         pending.items.insert(id, p);
     }
@@ -875,77 +1510,201 @@ pub fn read_moods(tag: &Tag) -> Vec<String> {
     split_multi(tag.get_strings(ItemKey::Mood).map(str::to_string))
 }
 
-/// Reads `LOCALBEAT_AI_ENRICHED` directly from the format's native tag (lofty's
-/// generic `Tag` discards custom keys that aren't in `ItemKey`).
-pub fn read_ai_enriched_path(path: &Path, file_type: FileType) -> Option<String> {
-    let mut f = std::fs::File::open(path).ok()?;
-    let opts = parse_relaxed();
-    match file_type {
-        FileType::Flac => {
-            let flac = lofty::flac::FlacFile::read_from(&mut f, opts).ok()?;
-            flac.vorbis_comments()?.get(AI_ENRICHED_KEY).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-        }
-        FileType::Vorbis => {
-            let v = VorbisFile::read_from(&mut f, opts).ok()?;
-            v.vorbis_comments().get(AI_ENRICHED_KEY).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-        }
-        FileType::Opus => {
-            let o = OpusFile::read_from(&mut f, opts).ok()?;
-            o.vorbis_comments().get(AI_ENRICHED_KEY).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-        }
-        FileType::Mpeg => {
-            let m = MpegFile::read_from(&mut f, opts).ok()?;
-            let id3 = m.id3v2()?;
-            id3.iter().find_map(|frame| match frame {
-                Frame::UserText(u) if u.description.eq_ignore_ascii_case(AI_ENRICHED_KEY) => {
-                    let t = u.content.trim();
-                    (!t.is_empty()).then(|| t.to_string())
-                }
-                _ => None,
-            })
-        }
-        FileType::Mp4 => {
-            let m = Mp4File::read_from(&mut f, opts).ok()?;
-            let ilst = m.ilst()?;
-            let atom = ilst.get(&mp4_freeform(AI_ENRICHED_KEY))?;
-            atom.data().find_map(|d| match d {
-                AtomData::UTF8(s) | AtomData::UTF16(s) => {
-                    let t = s.trim();
-                    (!t.is_empty()).then(|| t.to_string())
-                }
-                _ => None,
-            })
-        }
-        _ => None,
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct OldFileTags {
-    pub genres: Vec<String>,
-    pub moods: Vec<String>,
+/// Custom `LOCALBEAT_*` fields read directly from each format's native tag
+/// (lofty's generic `Tag` discards custom keys that aren't in `ItemKey`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SongCustomTags {
+    pub energy: Option<String>,
+    pub tempo: Option<String>,
+    pub vocal: Option<String>,
+    pub familiarity: Option<String>,
+    pub occasions: Vec<String>,
+    pub song_year: Option<u16>,
     pub ai_enriched: Option<String>,
 }
 
-/// Writes GENRE, MOOD and LOCALBEAT_AI_ENRICHED into `path` using the format's
-/// native tag (so custom tags like ACCURATERIP/CDTOC are never lost), preserving
-/// `mtime`. Returns the file's previous values for undo.
-pub fn write_tags_to_file(
-    path: &Path,
-    genres: &[String],
-    moods: &[String],
-    ai_enriched: Option<&str>,
-) -> Result<OldFileTags> {
+fn nonempty(s: &str) -> Option<String> {
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+fn parse_song_year(s: &str) -> Option<u16> {
+    s.trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|&y| (1000..=9999).contains(&y))
+}
+
+fn read_custom_vorbis(vc: &VorbisComments) -> SongCustomTags {
+    SongCustomTags {
+        energy: vc.get(ENERGY_KEY).and_then(nonempty),
+        tempo: vc.get(TEMPO_KEY).and_then(nonempty),
+        vocal: vc.get(VOCAL_KEY).and_then(nonempty),
+        familiarity: vc.get(FAMILIARITY_KEY).and_then(nonempty),
+        occasions: split_multi(vc.get_all(OCCASION_KEY).map(str::to_string)),
+        song_year: vc.get(SONG_YEAR_KEY).and_then(parse_song_year),
+        ai_enriched: vc.get(AI_ENRICHED_KEY).and_then(nonempty),
+    }
+}
+
+fn id3_user_text(id3: &Id3v2Tag, key: &str) -> Vec<String> {
+    id3.iter()
+        .filter_map(|frame| match frame {
+            Frame::UserText(u) if u.description.eq_ignore_ascii_case(key) => nonempty(&u.content),
+            _ => None,
+        })
+        .collect()
+}
+
+fn read_custom_id3(id3: &Id3v2Tag) -> SongCustomTags {
+    let first = |k: &str| id3_user_text(id3, k).into_iter().next();
+    SongCustomTags {
+        energy: first(ENERGY_KEY),
+        tempo: first(TEMPO_KEY),
+        vocal: first(VOCAL_KEY),
+        familiarity: first(FAMILIARITY_KEY),
+        occasions: split_multi(id3_user_text(id3, OCCASION_KEY)),
+        song_year: first(SONG_YEAR_KEY).as_deref().and_then(parse_song_year),
+        ai_enriched: first(AI_ENRICHED_KEY),
+    }
+}
+
+fn mp4_atom_strings(ilst: &Ilst, key: &'static str) -> Vec<String> {
+    ilst.get(&mp4_freeform(key))
+        .map(|a| {
+            a.data()
+                .filter_map(|d| match d {
+                    AtomData::UTF8(s) | AtomData::UTF16(s) => nonempty(s),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn read_custom_mp4(ilst: &Ilst) -> SongCustomTags {
+    let first = |k: &'static str| mp4_atom_strings(ilst, k).into_iter().next();
+    SongCustomTags {
+        energy: first(ENERGY_KEY),
+        tempo: first(TEMPO_KEY),
+        vocal: first(VOCAL_KEY),
+        familiarity: first(FAMILIARITY_KEY),
+        occasions: split_multi(mp4_atom_strings(ilst, OCCASION_KEY)),
+        song_year: first(SONG_YEAR_KEY).as_deref().and_then(parse_song_year),
+        ai_enriched: first(AI_ENRICHED_KEY),
+    }
+}
+
+/// Reads all `LOCALBEAT_*` custom tags in one file open from the format's native tag.
+pub fn read_custom_tags_path(path: &Path, file_type: FileType) -> SongCustomTags {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return SongCustomTags::default();
+    };
+    let opts = parse_relaxed();
+    match file_type {
+        FileType::Flac => lofty::flac::FlacFile::read_from(&mut f, opts)
+            .ok()
+            .and_then(|flac| flac.vorbis_comments().map(read_custom_vorbis))
+            .unwrap_or_default(),
+        FileType::Vorbis => VorbisFile::read_from(&mut f, opts)
+            .ok()
+            .map(|v| read_custom_vorbis(v.vorbis_comments()))
+            .unwrap_or_default(),
+        FileType::Opus => OpusFile::read_from(&mut f, opts)
+            .ok()
+            .map(|o| read_custom_vorbis(o.vorbis_comments()))
+            .unwrap_or_default(),
+        FileType::Mpeg => MpegFile::read_from(&mut f, opts)
+            .ok()
+            .and_then(|m| m.id3v2().map(read_custom_id3))
+            .unwrap_or_default(),
+        FileType::Mp4 => Mp4File::read_from(&mut f, opts)
+            .ok()
+            .and_then(|m| m.ilst().map(read_custom_mp4))
+            .unwrap_or_default(),
+        _ => SongCustomTags::default(),
+    }
+}
+
+/// Reads all `LOCALBEAT_*` custom tags from `path`, detecting its format automatically.
+pub fn read_custom_tags_file(path: &Path) -> SongCustomTags {
+    let Ok(probe) = lofty::probe::Probe::open(path) else {
+        return SongCustomTags::default();
+    };
+    let Ok(probe) = probe.guess_file_type() else {
+        return SongCustomTags::default();
+    };
+    let Some(ft) = probe.file_type() else {
+        return SongCustomTags::default();
+    };
+    read_custom_tags_path(path, ft)
+}
+
+/// Reads `LOCALBEAT_AI_ENRICHED` directly from the format's native tag.
+pub fn read_ai_enriched_path(path: &Path, file_type: FileType) -> Option<String> {
+    read_custom_tags_path(path, file_type).ai_enriched
+}
+
+/// Complete set of LocalBeat AI-managed tags on a single audio file (v1 & v2).
+/// Also used as the undo snapshot (`OldFileTags`) so pre-enrichment state
+/// restores cleanly across both v1 and v2 backups.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SongAiTags {
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default)]
+    pub moods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tempo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vocal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub familiarity: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub occasions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_year: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_enriched: Option<String>,
+}
+
+pub type OldFileTags = SongAiTags;
+
+impl SongAiTags {
+    fn cleaned(&self) -> SongAiTags {
+        SongAiTags {
+            genres: split_multi(self.genres.iter().cloned()),
+            moods: split_multi(self.moods.iter().cloned()),
+            energy: self.energy.as_deref().and_then(nonempty),
+            tempo: self.tempo.as_deref().and_then(nonempty),
+            vocal: self.vocal.as_deref().and_then(nonempty),
+            familiarity: self.familiarity.as_deref().and_then(nonempty),
+            occasions: split_multi(self.occasions.iter().cloned()),
+            song_year: self.song_year.filter(|&y| (1000..=9999).contains(&y)),
+            ai_enriched: self.ai_enriched.as_deref().and_then(nonempty),
+        }
+    }
+}
+
+/// Writes all LocalBeat AI-managed tags (`GENRE`, `MOOD`, `LOCALBEAT_ENERGY`,
+/// `LOCALBEAT_TEMPO`, `LOCALBEAT_VOCAL`, `LOCALBEAT_FAMILIARITY`,
+/// `LOCALBEAT_OCCASION`, `LOCALBEAT_SONG_YEAR`, `LOCALBEAT_AI_ENRICHED`) into
+/// `path` using the format's native tag (so custom tags like ACCURATERIP/CDTOC
+/// and ORIGINALDATE are never lost), preserving `mtime`. Returns the file's
+/// previous values for undo.
+pub fn write_song_tags_to_file(path: &Path, tags: &SongAiTags) -> Result<OldFileTags> {
     let orig_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let probe = lofty::probe::Probe::open(path)
         .with_context(|| format!("opening {}", path.display()))?
         .guess_file_type()
         .with_context(|| format!("detecting format of {}", path.display()))?;
-    let ft = probe.file_type().ok_or_else(|| anyhow::anyhow!("unsupported audio format: {}", path.display()))?;
+    let ft = probe
+        .file_type()
+        .ok_or_else(|| anyhow::anyhow!("unsupported audio format: {}", path.display()))?;
 
-    let clean_genres: Vec<String> = genres.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    let clean_moods: Vec<String> = moods.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    let clean_marker = ai_enriched.map(str::trim).filter(|s| !s.is_empty());
+    let clean = tags.cleaned();
 
     let old = match ft {
         FileType::Flac => {
@@ -958,7 +1717,7 @@ pub fn write_tags_to_file(
                 flac.set_vorbis_comments(VorbisComments::new());
             }
             let vc = flac.vorbis_comments_mut().unwrap();
-            let old = edit_vorbis(vc, &clean_genres, &clean_moods, clean_marker);
+            let old = edit_vorbis(vc, &clean);
             flac.save_to_path(path, WriteOptions::default())
                 .with_context(|| format!("saving FLAC {}", path.display()))?;
             old
@@ -969,7 +1728,7 @@ pub fn write_tags_to_file(
                 VorbisFile::read_from(&mut f, parse_relaxed())
                     .with_context(|| format!("reading Ogg Vorbis {}", path.display()))?
             };
-            let old = edit_vorbis(v.vorbis_comments_mut(), &clean_genres, &clean_moods, clean_marker);
+            let old = edit_vorbis(v.vorbis_comments_mut(), &clean);
             v.save_to_path(path, WriteOptions::default())
                 .with_context(|| format!("saving Ogg Vorbis {}", path.display()))?;
             old
@@ -980,7 +1739,7 @@ pub fn write_tags_to_file(
                 OpusFile::read_from(&mut f, parse_relaxed())
                     .with_context(|| format!("reading Opus {}", path.display()))?
             };
-            let old = edit_vorbis(o.vorbis_comments_mut(), &clean_genres, &clean_moods, clean_marker);
+            let old = edit_vorbis(o.vorbis_comments_mut(), &clean);
             o.save_to_path(path, WriteOptions::default())
                 .with_context(|| format!("saving Opus {}", path.display()))?;
             old
@@ -996,9 +1755,8 @@ pub fn write_tags_to_file(
             }
             let id3 = mpeg.id3v2_mut().unwrap();
             fix_id3_languages_in_place(id3);
-            let old = edit_id3(id3, &clean_genres, &clean_moods, clean_marker);
-            save_id3_mp3(id3, path)
-                .with_context(|| format!("saving MP3 {}", path.display()))?;
+            let old = edit_id3(id3, &clean);
+            save_id3_mp3(id3, path).with_context(|| format!("saving MP3 {}", path.display()))?;
             old
         }
         FileType::Mp4 => {
@@ -1011,7 +1769,7 @@ pub fn write_tags_to_file(
                 mp4.set_ilst(Ilst::new());
             }
             let ilst = mp4.ilst_mut().unwrap();
-            let old = edit_mp4(ilst, &clean_genres, &clean_moods, clean_marker);
+            let old = edit_mp4(ilst, &clean);
             ilst.save_to_path(path, WriteOptions::default())
                 .with_context(|| format!("saving MP4 {}", path.display()))?;
             old
@@ -1020,33 +1778,86 @@ pub fn write_tags_to_file(
     };
 
     if let Some(mtime) = orig_mtime {
-        let _ = std::fs::File::options().write(true).open(path).and_then(|f| f.set_modified(mtime));
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(mtime));
     }
     Ok(old)
 }
 
-fn edit_vorbis(vc: &mut VorbisComments, genres: &[String], moods: &[String], marker: Option<&str>) -> OldFileTags {
+/// Convenience v1 wrapper writing GENRE, MOOD and LOCALBEAT_AI_ENRICHED.
+pub fn write_tags_to_file(
+    path: &Path,
+    genres: &[String],
+    moods: &[String],
+    ai_enriched: Option<&str>,
+) -> Result<OldFileTags> {
+    write_song_tags_to_file(
+        path,
+        &SongAiTags {
+            genres: genres.to_vec(),
+            moods: moods.to_vec(),
+            ai_enriched: ai_enriched.map(str::to_string),
+            ..Default::default()
+        },
+    )
+}
+
+fn set_vorbis_opt(vc: &mut VorbisComments, key: &str, val: Option<&str>) {
+    let _ = vc.remove(key);
+    if let Some(v) = val {
+        vc.insert(key.to_string(), v.to_string());
+    }
+}
+
+fn edit_vorbis(vc: &mut VorbisComments, tags: &SongAiTags) -> OldFileTags {
+    let custom = read_custom_vorbis(vc);
     let old = OldFileTags {
         genres: split_multi(vc.get_all("GENRE").map(str::to_string)),
         moods: split_multi(vc.get_all("MOOD").map(str::to_string)),
-        ai_enriched: vc.get(AI_ENRICHED_KEY).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        energy: custom.energy,
+        tempo: custom.tempo,
+        vocal: custom.vocal,
+        familiarity: custom.familiarity,
+        occasions: custom.occasions,
+        song_year: custom.song_year,
+        ai_enriched: custom.ai_enriched,
     };
     let _ = vc.remove("GENRE");
-    for g in genres {
+    for g in &tags.genres {
         vc.push("GENRE".to_string(), g.clone());
     }
     let _ = vc.remove("MOOD");
-    for m in moods {
+    for m in &tags.moods {
         vc.push("MOOD".to_string(), m.clone());
     }
-    let _ = vc.remove(AI_ENRICHED_KEY);
-    if let Some(val) = marker {
-        vc.insert(AI_ENRICHED_KEY.to_string(), val.to_string());
+    set_vorbis_opt(vc, ENERGY_KEY, tags.energy.as_deref());
+    set_vorbis_opt(vc, TEMPO_KEY, tags.tempo.as_deref());
+    set_vorbis_opt(vc, VOCAL_KEY, tags.vocal.as_deref());
+    set_vorbis_opt(vc, FAMILIARITY_KEY, tags.familiarity.as_deref());
+    let _ = vc.remove(OCCASION_KEY);
+    for o in &tags.occasions {
+        vc.push(OCCASION_KEY.to_string(), o.clone());
     }
+    let year_s = tags.song_year.map(|y| y.to_string());
+    set_vorbis_opt(vc, SONG_YEAR_KEY, year_s.as_deref());
+    set_vorbis_opt(vc, AI_ENRICHED_KEY, tags.ai_enriched.as_deref());
     old
 }
 
-fn edit_id3(id3: &mut Id3v2Tag, genres: &[String], moods: &[String], marker: Option<&str>) -> OldFileTags {
+fn set_id3_user_text(id3: &mut Id3v2Tag, key: &str, val: Option<&str>) {
+    id3.retain(|f| !matches!(f, Frame::UserText(u) if u.description.eq_ignore_ascii_case(key)));
+    if let Some(v) = val {
+        id3.insert(Frame::UserText(ExtendedTextFrame::new(
+            TextEncoding::UTF8,
+            key.to_string(),
+            v.to_string(),
+        )));
+    }
+}
+
+fn edit_id3(id3: &mut Id3v2Tag, tags: &SongAiTags) -> OldFileTags {
     let old_genres = id3
         .genres()
         .map(|it| split_multi(it.map(str::to_string)))
@@ -1056,70 +1867,91 @@ fn edit_id3(id3: &mut Id3v2Tag, genres: &[String], moods: &[String], marker: Opt
         .get_text(&mood_id)
         .map(|s| split_multi([s.to_string()]))
         .unwrap_or_default();
-    let old_ai = id3.iter().find_map(|frame| match frame {
-        Frame::UserText(u) if u.description.eq_ignore_ascii_case(AI_ENRICHED_KEY) => {
-            let t = u.content.trim();
-            (!t.is_empty()).then(|| t.to_string())
-        }
-        _ => None,
-    });
+    let custom = read_custom_id3(id3);
 
     let genre_id = FrameId::Valid(Cow::Borrowed("TCON"));
     let _ = id3.remove(&genre_id);
-    if !genres.is_empty() {
-        id3.insert(Frame::Text(TextInformationFrame::new(genre_id, TextEncoding::UTF8, genres.join("\0"))));
+    if !tags.genres.is_empty() {
+        id3.insert(Frame::Text(TextInformationFrame::new(
+            genre_id,
+            TextEncoding::UTF8,
+            tags.genres.join("\0"),
+        )));
     }
 
     let _ = id3.remove(&mood_id);
-    if !moods.is_empty() {
-        id3.insert(Frame::Text(TextInformationFrame::new(mood_id, TextEncoding::UTF8, moods.join("\0"))));
-    }
-
-    id3.retain(|f| !matches!(f, Frame::UserText(u) if u.description.eq_ignore_ascii_case(AI_ENRICHED_KEY)));
-    if let Some(val) = marker {
-        id3.insert(Frame::UserText(ExtendedTextFrame::new(
+    if !tags.moods.is_empty() {
+        id3.insert(Frame::Text(TextInformationFrame::new(
+            mood_id,
             TextEncoding::UTF8,
-            AI_ENRICHED_KEY.to_string(),
-            val.to_string(),
+            tags.moods.join("\0"),
         )));
     }
-    OldFileTags { genres: old_genres, moods: old_moods, ai_enriched: old_ai }
+
+    set_id3_user_text(id3, ENERGY_KEY, tags.energy.as_deref());
+    set_id3_user_text(id3, TEMPO_KEY, tags.tempo.as_deref());
+    set_id3_user_text(id3, VOCAL_KEY, tags.vocal.as_deref());
+    set_id3_user_text(id3, FAMILIARITY_KEY, tags.familiarity.as_deref());
+    let occ = (!tags.occasions.is_empty()).then(|| tags.occasions.join("; "));
+    set_id3_user_text(id3, OCCASION_KEY, occ.as_deref());
+    let year_s = tags.song_year.map(|y| y.to_string());
+    set_id3_user_text(id3, SONG_YEAR_KEY, year_s.as_deref());
+    set_id3_user_text(id3, AI_ENRICHED_KEY, tags.ai_enriched.as_deref());
+
+    OldFileTags {
+        genres: old_genres,
+        moods: old_moods,
+        energy: custom.energy,
+        tempo: custom.tempo,
+        vocal: custom.vocal,
+        familiarity: custom.familiarity,
+        occasions: custom.occasions,
+        song_year: custom.song_year,
+        ai_enriched: custom.ai_enriched,
+    }
 }
 
-fn edit_mp4(ilst: &mut Ilst, genres: &[String], moods: &[String], marker: Option<&str>) -> OldFileTags {
-    let mood_ident = mp4_freeform("MOOD");
-    let ai_ident = mp4_freeform(AI_ENRICHED_KEY);
-    let read_atom = |ilst: &Ilst, ident: &AtomIdent<'_>| -> Vec<String> {
-        ilst.get(ident)
-            .map(|a| {
-                a.data()
-                    .filter_map(|d| match d {
-                        AtomData::UTF8(s) | AtomData::UTF16(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+fn set_mp4_opt(ilst: &mut Ilst, key: &'static str, val: Option<&str>) {
+    let ident = mp4_freeform(key);
+    let _ = ilst.remove(&ident);
+    if let Some(v) = val {
+        ilst.replace_atom(Atom::new(ident, AtomData::UTF8(v.to_string())));
+    }
+}
+
+fn edit_mp4(ilst: &mut Ilst, tags: &SongAiTags) -> OldFileTags {
+    let custom = read_custom_mp4(ilst);
     let old = OldFileTags {
-        genres: ilst.genre().map(|g| split_multi([g.into_owned()])).unwrap_or_default(),
-        moods: split_multi(read_atom(ilst, &mood_ident)),
-        ai_enriched: read_atom(ilst, &ai_ident).into_iter().map(|s| s.trim().to_string()).find(|s| !s.is_empty()),
+        genres: ilst
+            .genre()
+            .map(|g| split_multi([g.into_owned()]))
+            .unwrap_or_default(),
+        moods: split_multi(mp4_atom_strings(ilst, "MOOD")),
+        energy: custom.energy,
+        tempo: custom.tempo,
+        vocal: custom.vocal,
+        familiarity: custom.familiarity,
+        occasions: custom.occasions,
+        song_year: custom.song_year,
+        ai_enriched: custom.ai_enriched,
     };
 
-    if genres.is_empty() {
+    if tags.genres.is_empty() {
         ilst.remove_genre();
     } else {
-        ilst.set_genre(genres.join("; "));
+        ilst.set_genre(tags.genres.join("; "));
     }
-    let _ = ilst.remove(&mood_ident);
-    if !moods.is_empty() {
-        ilst.replace_atom(Atom::new(mood_ident, AtomData::UTF8(moods.join("; "))));
-    }
-    let _ = ilst.remove(&ai_ident);
-    if let Some(val) = marker {
-        ilst.replace_atom(Atom::new(ai_ident, AtomData::UTF8(val.to_string())));
-    }
+    let moods = (!tags.moods.is_empty()).then(|| tags.moods.join("; "));
+    set_mp4_opt(ilst, "MOOD", moods.as_deref());
+    set_mp4_opt(ilst, ENERGY_KEY, tags.energy.as_deref());
+    set_mp4_opt(ilst, TEMPO_KEY, tags.tempo.as_deref());
+    set_mp4_opt(ilst, VOCAL_KEY, tags.vocal.as_deref());
+    set_mp4_opt(ilst, FAMILIARITY_KEY, tags.familiarity.as_deref());
+    let occ = (!tags.occasions.is_empty()).then(|| tags.occasions.join("; "));
+    set_mp4_opt(ilst, OCCASION_KEY, occ.as_deref());
+    let year_s = tags.song_year.map(|y| y.to_string());
+    set_mp4_opt(ilst, SONG_YEAR_KEY, year_s.as_deref());
+    set_mp4_opt(ilst, AI_ENRICHED_KEY, tags.ai_enriched.as_deref());
     old
 }
 
@@ -1127,8 +1959,12 @@ fn fix_id3_languages_in_place(id3: &mut Id3v2Tag) {
     let valid = |l: &[u8; 3]| l.iter().all(|b| b.is_ascii_alphabetic());
     id3.retain_mut(|frame| {
         match frame {
-            Frame::Comment(c) if !valid(&c.language) => c.language = lofty::tag::items::UNKNOWN_LANGUAGE,
-            Frame::UnsynchronizedText(u) if !valid(&u.language) => u.language = lofty::tag::items::UNKNOWN_LANGUAGE,
+            Frame::Comment(c) if !valid(&c.language) => {
+                c.language = lofty::tag::items::UNKNOWN_LANGUAGE
+            }
+            Frame::UnsynchronizedText(u) if !valid(&u.language) => {
+                u.language = lofty::tag::items::UNKNOWN_LANGUAGE
+            }
             _ => {}
         }
         true
@@ -1152,8 +1988,15 @@ pub(crate) fn save_id3_mp3(id3: &Id3v2Tag, path: &Path) -> Result<()> {
             | ((b[1] as usize) << 14)
             | ((b[2] as usize) << 7)
             | (b[3] as usize);
-        let footer = if ver >= 4 && (flags & 0x10 != 0) { 10 } else { 0 };
-        let next = off.saturating_add(10).saturating_add(body).saturating_add(footer);
+        let footer = if ver >= 4 && (flags & 0x10 != 0) {
+            10
+        } else {
+            0
+        };
+        let next = off
+            .saturating_add(10)
+            .saturating_add(body)
+            .saturating_add(footer);
         if next > orig.len() {
             break;
         }
@@ -1164,7 +2007,10 @@ pub(crate) fn save_id3_mp3(id3: &Id3v2Tag, path: &Path) -> Result<()> {
         .with_context(|| format!("encoding ID3v2 tag for {}", path.display()))?;
     out.extend_from_slice(&orig[off..]);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("track.mp3");
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("track.mp3");
     let tmp = parent.join(format!(".{name}.retag.tmp"));
     let orig_perms = std::fs::metadata(path).map(|m| m.permissions()).ok();
     std::fs::write(&tmp, &out).with_context(|| format!("writing {}", tmp.display()))?;
@@ -1183,7 +2029,12 @@ mod tests {
     use crate::library::{Origin, ScanStats, Song};
 
     fn test_lib() -> Library {
-        let make = |artist: &str, album: &str, title: &str, year: u16, genres: &[&str], ai: Option<&str>| Song {
+        let make = |artist: &str,
+                    album: &str,
+                    title: &str,
+                    year: u16,
+                    genres: &[&str],
+                    ai: Option<&str>| Song {
             path: PathBuf::from(format!("/m/{artist}/{album}/{title}.flac")),
             size: 100,
             mtime: 1000,
@@ -1201,6 +2052,12 @@ mod tests {
             genre: genres.first().map(|s| s.to_string()),
             genres: genres.iter().map(|s| s.to_string()).collect(),
             moods: Vec::new(),
+            energy: None,
+            tempo: None,
+            vocal: None,
+            familiarity: None,
+            occasions: Vec::new(),
+            song_year: None,
             ai_enriched: ai.map(str::to_string),
             seconds: 200.0,
             codec: "FLAC".into(),
@@ -1214,8 +2071,8 @@ mod tests {
         };
         let songs = vec![
             make("10,000 Maniacs", "In My Tribe", "What's the Matter Here?", 1987, &["Rock"], None),
-            make("Guns N' Roses", "Appetite for Destruction", "Welcome to the Jungle", 1987, &["Rock"], None),
-            make("Miles Davis", "Kind of Blue", "So What", 1959, &["Jazz", "Cool & Modal Jazz"], Some("v1")),
+            make("Guns N' Roses", "Appetite for Destruction", "Welcome to the Jungle", 1987, &["Rock"], Some("v1")),
+            make("Miles Davis", "Kind of Blue", "So What", 1959, &["Jazz", "Cool & Modal Jazz"], Some("v2")),
         ];
         Library::build(songs, &mut ScanStats::default())
     }
@@ -1223,18 +2080,98 @@ mod tests {
     #[test]
     fn export_skips_enriched_and_chunks() {
         let lib = test_lib();
-        let tax = Taxonomy::default_v1();
+        let tax = Taxonomy::default_v2();
         let pending = PendingStore::default();
         let st = stats(&lib, &tax, &pending);
-        assert_eq!((st.total_albums, st.enriched_current, st.remaining_to_export), (3, 1, 2));
+        assert_eq!((st.total_albums, st.enriched_current, st.enriched_older, st.remaining_to_export), (3, 1, 1, 2));
 
-        let batch = export_batch_prompt(&lib, &tax, &pending, &ExportOptions { batch_size: 1, ..Default::default() }).unwrap();
+        let batch = export_batch_prompt(
+            &lib,
+            &tax,
+            &pending,
+            &ExportOptions {
+                batch_size: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(batch.album_ids.len(), 1);
         assert_eq!(batch.total_candidates, 2);
         assert_eq!(batch.remaining_after, 1);
         assert!(batch.prompt.contains("Allowed Broad Genres & Subgenres"));
         assert!(batch.prompt.contains("Allowed Moods"));
+        assert!(batch.prompt.contains("Allowed Occasions"));
+        assert!(batch.prompt.contains("Christmas"));
         assert!(!batch.prompt.contains("Kind of Blue"));
+    }
+
+    #[test]
+    fn v1_taxonomy_upgrades_cleanly_to_v2() {
+        let mut tax = Taxonomy {
+            version: "v1".into(),
+            broad_genres: Taxonomy::default_v2().broad_genres,
+            cross_cutting_subgenres: Vec::new(),
+            moods: vec!["Chill".into(), "Late Night".into(), "Custom Mood".into()],
+            occasions: Vec::new(),
+        };
+        assert!(tax.upgrade_to_v2());
+        assert_eq!(tax.version, "v2");
+        assert!(tax.cross_cutting_subgenres.iter().any(|s| s == "Christmas"));
+        assert!(!tax.moods.iter().any(|m| m.eq_ignore_ascii_case("Late Night")));
+        assert!(tax.moods.iter().any(|m| m == "Custom Mood"));
+        assert!(tax.occasions.iter().any(|o| o == "Late Night"));
+        assert!(tax.occasions.iter().any(|o| o == "Children's Gathering"));
+    }
+
+    #[test]
+    fn v2_song_level_parse_validation_and_overrides() {
+        let lib = test_lib();
+        let tax = Taxonomy::default_v2();
+        let album = lib.albums.iter().find(|a| a.title == "In My Tribe").unwrap();
+        let aid = album_id(&album.key);
+        let sid = song_id(&album.key, &lib.songs[album.songs[0]]);
+
+        let reply = format!(
+            r#"{{
+              "albums": [{{
+                "id": "{aid}",
+                "broad_genre": "Alternative & Indie",
+                "subgenres": ["Jangle Pop", "College Rock"],
+                "christmas": false,
+                "confidence": "high",
+                "note": "",
+                "songs": [{{
+                  "id": "{sid}",
+                  "christmas": true,
+                  "moods": ["introspective", "Acoustic"],
+                  "energy": "medium",
+                  "tempo": "mid",
+                  "vocal": "vocal",
+                  "familiarity": "deep-cut",
+                  "occasions": ["walking in the woods", "rainy day"],
+                  "song_year": 1986,
+                  "confidence": "high",
+                  "note": ""
+                }}]
+              }}]
+            }}"#
+        );
+        let (props, unmatched) = parse_response(&reply, &lib, &tax).unwrap();
+        assert!(unmatched.is_empty());
+        assert_eq!(props.len(), 1);
+        let p = &props[0];
+        assert!(p.is_high_confidence_clean());
+        assert_eq!(p.songs.len(), 1);
+        let tags = p.effective_song_tags(&p.songs[0], &tax.version);
+        assert_eq!(tags.genres, ["Alternative & Indie", "Jangle Pop", "College Rock", "Christmas"]);
+        assert_eq!(tags.moods, ["Introspective", "Acoustic"]);
+        assert_eq!(tags.energy.as_deref(), Some("Medium"));
+        assert_eq!(tags.tempo.as_deref(), Some("Mid"));
+        assert_eq!(tags.vocal.as_deref(), Some("Vocal"));
+        assert_eq!(tags.familiarity.as_deref(), Some("Deep cut"));
+        assert_eq!(tags.occasions, ["Walking in the Woods", "Rainy Day"]);
+        assert_eq!(tags.song_year, Some(1986));
+        assert_eq!(tags.ai_enriched.as_deref(), Some("v2"));
     }
 
     #[test]
@@ -1242,21 +2179,44 @@ mod tests {
         let lib = test_lib();
         let tax = Taxonomy::default_v1();
         let mut pending = PendingStore::default();
-        let maniacs_id = album_id(&lib.albums.iter().find(|a| a.title == "In My Tribe").unwrap().key);
-        let gnr_id = album_id(&lib.albums.iter().find(|a| a.title == "Appetite for Destruction").unwrap().key);
+        let maniacs_id = album_id(
+            &lib.albums
+                .iter()
+                .find(|a| a.title == "In My Tribe")
+                .unwrap()
+                .key,
+        );
+        let gnr_id = album_id(
+            &lib.albums
+                .iter()
+                .find(|a| a.title == "Appetite for Destruction")
+                .unwrap()
+                .key,
+        );
 
         let ai_reply = format!(
             "Sure! Here are your albums:\n\n```json\n{{\n  \"albums\": [\n    {{\"id\": \"{maniacs_id}\", \"broad_genre\": \"alternative & indie\", \"subgenres\": [\"jangle pop\", \"College Rock\"], \"moods\": [\"introspective\", \"Acoustic\"], \"confidence\": \"high\", \"note\": \"\"}},\n    {{\"id\": \"{gnr_id}\", \"broad_genre\": \"Rock\", \"subgenres\": [\"Hard Rock\", \"Made Up Genre\"], \"moods\": [\"Energetic\", \"Gritty\"], \"confidence\": \"medium\", \"note\": \"Borderline metal\"}}\n  ]\n}}\n```\nHope that helps!"
         );
         let sum = import_response(&ai_reply, &lib, &tax, &mut pending).unwrap();
-        assert_eq!((sum.added, sum.updated, sum.unmatched.len(), sum.warning_count), (2, 0, 0, 1));
+        assert_eq!(
+            (
+                sum.added,
+                sum.updated,
+                sum.unmatched.len(),
+                sum.warning_count
+            ),
+            (2, 0, 0, 1)
+        );
 
         let m = &pending.items[&maniacs_id];
         assert_eq!(m.broad_genre, "Alternative & Indie");
         assert_eq!(m.subgenres, ["Jangle Pop", "College Rock"]);
         assert_eq!(m.moods, ["Introspective", "Acoustic"]);
         assert!(m.warnings.is_empty());
-        assert_eq!(m.final_genres(), ["Alternative & Indie", "Jangle Pop", "College Rock"]);
+        assert_eq!(
+            m.final_genres(),
+            ["Alternative & Indie", "Jangle Pop", "College Rock"]
+        );
 
         // Flag GNR for follow-up discussion.
         let g = pending.items.get_mut(&gnr_id).unwrap();
@@ -1298,7 +2258,11 @@ mod tests {
         crate::flac_encode::write_flac(&file, &frames, &tags, None, 0).unwrap();
         let orig_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
 
-        let genres = vec!["Alternative & Indie".into(), "Jangle Pop".into(), "College Rock".into()];
+        let genres = vec![
+            "Alternative & Indie".into(),
+            "Jangle Pop".into(),
+            "College Rock".into(),
+        ];
         let moods = vec!["Introspective".into(), "Acoustic".into()];
         let old = write_tags_to_file(&file, &genres, &moods, Some("v1")).unwrap();
         assert_eq!(old.genres, ["Rock"]);
@@ -1306,25 +2270,129 @@ mod tests {
         assert_eq!(old.ai_enriched, None);
 
         // mtime preserved.
-        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), orig_mtime);
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().modified().unwrap(),
+            orig_mtime
+        );
 
         // Tags read back cleanly and ACCURATERIP was NOT lost.
         let flac = crate::flacfile::read_tags(&file).unwrap();
         assert_eq!(flac.tag("ACCURATERIP"), Some("v2 200"));
         assert_eq!(flac.tag(AI_ENRICHED_KEY), Some("v1"));
-        assert_eq!(read_ai_enriched_path(&file, FileType::Flac).as_deref(), Some("v1"));
+        assert_eq!(
+            read_ai_enriched_path(&file, FileType::Flac).as_deref(),
+            Some("v1")
+        );
 
         let tf = lofty::read_from_path(&file).unwrap();
         let t = tf.primary_tag().unwrap();
-        assert_eq!(t.get_strings(ItemKey::Genre).collect::<Vec<_>>(), ["Alternative & Indie", "Jangle Pop", "College Rock"]);
+        assert_eq!(
+            t.get_strings(ItemKey::Genre).collect::<Vec<_>>(),
+            ["Alternative & Indie", "Jangle Pop", "College Rock"]
+        );
         assert_eq!(read_moods(t), ["Introspective", "Acoustic"]);
 
         // Undo restores old tags and clears LOCALBEAT_AI_ENRICHED.
         write_tags_to_file(&file, &old.genres, &old.moods, old.ai_enriched.as_deref()).unwrap();
         assert_eq!(read_ai_enriched_path(&file, FileType::Flac), None);
         let tf2 = lofty::read_from_path(&file).unwrap();
-        assert_eq!(tf2.primary_tag().unwrap().get_strings(ItemKey::Genre).collect::<Vec<_>>(), ["Rock"]);
+        assert_eq!(
+            tf2.primary_tag()
+                .unwrap()
+                .get_strings(ItemKey::Genre)
+                .collect::<Vec<_>>(),
+            ["Rock"]
+        );
         assert!(read_moods(tf2.primary_tag().unwrap()).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_v2_song_tags_round_trip_on_flac_and_mp3() {
+        let dir = std::env::temp_dir().join(format!("localbeat-ai-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. FLAC round-trip + undo + preservation of ACCURATERIP & ORIGINALYEAR
+        let flac_file = dir.join("01. Song.flac");
+        let frames = vec![0u32; 4410];
+        let orig_tags = vec![
+            ("TITLE".into(), "White Christmas".into()),
+            ("ARTIST".into(), "Bing Crosby".into()),
+            ("ALBUM".into(), "Holiday Classics".into()),
+            ("GENRE".into(), "Pop".into()),
+            ("ORIGINALYEAR".into(), "1995".into()),
+            ("ACCURATERIP".into(), "v2 200".into()),
+        ];
+        crate::flac_encode::write_flac(&flac_file, &frames, &orig_tags, None, 0).unwrap();
+
+        let v2 = SongAiTags {
+            genres: vec!["Jazz".into(), "Vocal Jazz".into(), "Christmas".into()],
+            moods: vec!["Nostalgic".into(), "Chill".into()],
+            energy: Some("Low".into()),
+            tempo: Some("Slow".into()),
+            vocal: Some("Vocal".into()),
+            familiarity: Some("Hit".into()),
+            occasions: vec!["Dinner Party".into(), "Children's Gathering".into()],
+            song_year: Some(1942),
+            ai_enriched: Some("v2".into()),
+        };
+        let old = write_song_tags_to_file(&flac_file, &v2).unwrap();
+        assert_eq!(old.genres, ["Pop"]);
+        assert_eq!(old.energy, None);
+        assert_eq!(old.song_year, None);
+
+        let custom = read_custom_tags_path(&flac_file, FileType::Flac);
+        assert_eq!(custom.energy.as_deref(), Some("Low"));
+        assert_eq!(custom.tempo.as_deref(), Some("Slow"));
+        assert_eq!(custom.vocal.as_deref(), Some("Vocal"));
+        assert_eq!(custom.familiarity.as_deref(), Some("Hit"));
+        assert_eq!(custom.occasions, ["Dinner Party", "Children's Gathering"]);
+        assert_eq!(custom.song_year, Some(1942));
+        assert_eq!(custom.ai_enriched.as_deref(), Some("v2"));
+
+        // Existing non-AI tags untouched.
+        let flac = crate::flacfile::read_tags(&flac_file).unwrap();
+        assert_eq!(flac.tag("ACCURATERIP"), Some("v2 200"));
+        assert_eq!(flac.tag("ORIGINALYEAR"), Some("1995"));
+
+        // Undo clears all v2 fields cleanly.
+        write_song_tags_to_file(&flac_file, &old).unwrap();
+        assert_eq!(
+            read_custom_tags_path(&flac_file, FileType::Flac),
+            SongCustomTags::default()
+        );
+
+        // 2. MP3 round-trip (including zero-padded fallback path) + undo
+        let mp3_file = dir.join("02. Song.mp3");
+        let mut init_tag = Id3v2Tag::new();
+        init_tag.insert(Frame::Text(TextInformationFrame::new(
+            FrameId::Valid(Cow::Borrowed("TIT2")),
+            TextEncoding::UTF8,
+            "River".to_string(),
+        )));
+        let mut mp3_bytes = Vec::new();
+        init_tag
+            .dump_to(&mut mp3_bytes, WriteOptions::default())
+            .unwrap();
+        let mut frame = vec![0xFF, 0xFB, 0x90, 0x00];
+        frame.resize(417, 0xAA);
+        mp3_bytes.extend_from_slice(&vec![0u8; 512]);
+        mp3_bytes.extend_from_slice(&frame);
+        mp3_bytes.extend_from_slice(&frame);
+        std::fs::write(&mp3_file, &mp3_bytes).unwrap();
+
+        let old_mp3 = write_song_tags_to_file(&mp3_file, &v2).unwrap();
+        assert_eq!(old_mp3, SongAiTags::default());
+        let custom_mp3 = read_custom_tags_path(&mp3_file, FileType::Mpeg);
+        assert_eq!(custom_mp3, custom);
+
+        write_song_tags_to_file(&mp3_file, &old_mp3).unwrap();
+        assert_eq!(
+            read_custom_tags_path(&mp3_file, FileType::Mpeg),
+            SongCustomTags::default()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

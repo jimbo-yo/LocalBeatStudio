@@ -90,12 +90,24 @@ fn absorb(info: &mut SourceInfo, rev: &MetadataRevision) {
             continue;
         }
         if tag.std_key.is_none() {
-            if tag.key.eq_ignore_ascii_case("MOOD") || tag.key.eq_ignore_ascii_case(crate::ai_enrich::MP4_MOOD_KEY) {
+            use crate::ai_enrich as ai;
+            let k = &tag.key;
+            if k.eq_ignore_ascii_case("MOOD") || k.eq_ignore_ascii_case(ai::MP4_MOOD_KEY) {
                 push_multi(info, "MOOD", &value);
-            } else if tag.key.eq_ignore_ascii_case(crate::ai_enrich::AI_ENRICHED_KEY)
-                || tag.key.eq_ignore_ascii_case(crate::ai_enrich::MP4_AI_ENRICHED_KEY)
-            {
-                set(info, crate::ai_enrich::AI_ENRICHED_KEY, &value);
+            } else if k.eq_ignore_ascii_case(ai::OCCASION_KEY) || k.eq_ignore_ascii_case(ai::MP4_OCCASION_KEY) {
+                push_multi(info, ai::OCCASION_KEY, &value);
+            } else if k.eq_ignore_ascii_case(ai::AI_ENRICHED_KEY) || k.eq_ignore_ascii_case(ai::MP4_AI_ENRICHED_KEY) {
+                set(info, ai::AI_ENRICHED_KEY, &value);
+            } else if k.eq_ignore_ascii_case(ai::ENERGY_KEY) || k.eq_ignore_ascii_case(ai::MP4_ENERGY_KEY) {
+                set(info, ai::ENERGY_KEY, &value);
+            } else if k.eq_ignore_ascii_case(ai::TEMPO_KEY) || k.eq_ignore_ascii_case(ai::MP4_TEMPO_KEY) {
+                set(info, ai::TEMPO_KEY, &value);
+            } else if k.eq_ignore_ascii_case(ai::VOCAL_KEY) || k.eq_ignore_ascii_case(ai::MP4_VOCAL_KEY) {
+                set(info, ai::VOCAL_KEY, &value);
+            } else if k.eq_ignore_ascii_case(ai::FAMILIARITY_KEY) || k.eq_ignore_ascii_case(ai::MP4_FAMILIARITY_KEY) {
+                set(info, ai::FAMILIARITY_KEY, &value);
+            } else if k.eq_ignore_ascii_case(ai::SONG_YEAR_KEY) || k.eq_ignore_ascii_case(ai::MP4_SONG_YEAR_KEY) {
+                set(info, ai::SONG_YEAR_KEY, &value);
             }
             continue;
         }

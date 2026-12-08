@@ -94,6 +94,159 @@ pub struct Prefs {
     pub role: Option<crate::join::Role>,
     /// Library folders chosen in Settings (None: the OS's Music folder).
     pub folders: Folders,
+    /// AI genre/mood/attribute enrichment API settings (docs/adr/0001-song-level-ai-enrichment.md).
+    pub ai: AiPrefs,
+    /// UI theme preference (System / Dark / Light).
+    pub theme: ThemeMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub const ALL: [ThemeMode; 3] = [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::System => "Follow system",
+            ThemeMode::Dark => "Dark",
+            ThemeMode::Light => "Light",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "system" => Some(ThemeMode::System),
+            "dark" => Some(ThemeMode::Dark),
+            "light" => Some(ThemeMode::Light),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderKind {
+    #[default]
+    Gemini,
+    Anthropic,
+    OpenAiCompat,
+}
+
+impl AiProviderKind {
+    pub const ALL: [AiProviderKind; 3] = [
+        AiProviderKind::Gemini,
+        AiProviderKind::Anthropic,
+        AiProviderKind::OpenAiCompat,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AiProviderKind::Gemini => "Google Gemini",
+            AiProviderKind::Anthropic => "Anthropic Claude",
+            AiProviderKind::OpenAiCompat => "OpenAI-compatible (OpenAI / Ollama / OpenRouter)",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            AiProviderKind::Gemini => "gemini-3.5-flash-lite",
+            AiProviderKind::Anthropic => "claude-haiku-5-5",
+            AiProviderKind::OpenAiCompat => "gpt-4o-mini",
+        }
+    }
+
+    pub fn preset_models(self) -> &'static [&'static str] {
+        match self {
+            AiProviderKind::Gemini => &[
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash",
+                "gemini-3.8-flash",
+                "gemini-3.1-flash-lite",
+            ],
+            AiProviderKind::Anthropic => &[
+                "claude-haiku-5-5",
+                "claude-sonnet-5-5",
+                "claude-haiku-4-5-20251001",
+                "claude-sonnet-4-6",
+            ],
+            AiProviderKind::OpenAiCompat => &["gpt-4o-mini", "gpt-5-mini", "llama3.1:8b"],
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            AiProviderKind::OpenAiCompat => "https://api.openai.com/v1",
+            _ => "",
+        }
+    }
+}
+
+/// Settings for automated song-level AI enrichment (saved in `localbeat.json`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AiPrefs {
+    #[serde(default)]
+    pub provider: AiProviderKind,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default = "default_true")]
+    pub auto_enrich_on_rip: bool,
+    #[serde(default = "default_true")]
+    pub auto_apply_high_confidence: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AiPrefs {
+    fn default() -> Self {
+        AiPrefs {
+            provider: AiProviderKind::Gemini,
+            model: String::new(),
+            api_key: String::new(),
+            base_url: String::new(),
+            auto_enrich_on_rip: true,
+            auto_apply_high_confidence: true,
+        }
+    }
+}
+
+impl AiPrefs {
+    /// True when an API provider is configured (an API key is set, or a local
+    /// OpenAI-compatible base URL such as Ollama is configured).
+    pub fn enabled(&self) -> bool {
+        !self.api_key.trim().is_empty()
+            || (self.provider == AiProviderKind::OpenAiCompat && !self.base_url.trim().is_empty())
+    }
+
+    pub fn effective_model(&self) -> &str {
+        let m = self.model.trim();
+        if m.is_empty() { self.provider.default_model() } else { m }
+    }
+
+    pub fn effective_base_url(&self) -> &str {
+        let u = self.base_url.trim().trim_end_matches('/');
+        if u.is_empty() { self.provider.default_base_url() } else { u }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -175,6 +328,8 @@ impl Default for Prefs {
             server: ServerPrefs::default(),
             role: None,
             folders: Folders::default(),
+            ai: AiPrefs::default(),
+            theme: ThemeMode::default(),
         }
     }
 }
@@ -253,6 +408,15 @@ impl Prefs {
                 None => Some(crate::join::Role::Admin), // set up before roles existed
             },
             folders: Self::folders(&s.config_dir),
+            ai: v
+                .get("ai")
+                .and_then(|x| serde_json::from_value::<AiPrefs>(x.clone()).ok())
+                .unwrap_or_default(),
+            theme: v
+                .get("theme")
+                .and_then(|x| x.as_str())
+                .and_then(ThemeMode::parse)
+                .unwrap_or_default(),
         }
     }
 
@@ -282,6 +446,8 @@ impl Prefs {
         };
         let path = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         v["folders"] = serde_json::json!({"flac": path(&self.folders.flac), "misc": path(&self.folders.misc)});
+        v["ai"] = serde_json::to_value(&self.ai)?;
+        v["theme"] = self.theme.as_str().into();
         v["last_space"] = match &self.last_space {
             Some((total, free, music, date)) => serde_json::json!({"total": total, "free": free, "music": music, "date": date}),
             None => serde_json::Value::Null,
@@ -397,6 +563,15 @@ mod tests {
             },
             role: Some(crate::join::Role::Listener),
             folders: Folders { flac: Some(PathBuf::from("/music/FLAC")), misc: None },
+            ai: AiPrefs {
+                provider: AiProviderKind::Gemini,
+                model: "gemini-3.5-flash-lite".into(),
+                api_key: "test-key".into(),
+                base_url: String::new(),
+                auto_enrich_on_rip: true,
+                auto_apply_high_confidence: true,
+            },
+            theme: ThemeMode::Dark,
         };
         p.save(&s).unwrap();
         assert_eq!(Prefs::load(&s), p);

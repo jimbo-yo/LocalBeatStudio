@@ -148,14 +148,9 @@ fn toc_from_key(key: &str) -> Result<(Toc, String)> {
 
 /// Looks up a MusicBrainz disc ID and rebuilds the TOC from its track offsets.
 pub fn toc_from_musicbrainz(disc_id: &str) -> Result<Toc> {
-    let url = format!("https://musicbrainz.org/ws/2/discid/{disc_id}?fmt=json&inc=");
-    let v: serde_json::Value = crate::http::agent()
-        .get(&url)
-        .call()
+    let v = crate::http::musicbrainz(&format!("discid/{disc_id}?inc="))
         .with_context(|| format!("looking up disc ID {disc_id} on MusicBrainz"))?
-        .body_mut()
-        .read_json()
-        .context("reading MusicBrainz reply")?;
+        .ok_or_else(|| anyhow!("disc ID {disc_id} not found on MusicBrainz"))?;
     let offsets: Vec<u32> = v["offsets"]
         .as_array()
         .ok_or_else(|| anyhow!("MusicBrainz reply has no offsets (disc ID not found?)"))?

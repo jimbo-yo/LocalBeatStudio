@@ -9,7 +9,6 @@ use localbeat_core::join::Role;
 use localbeat_core::subsonic::Subsonic;
 use localbeat_core::tunnel::{EndpointKind, LinkState};
 
-use crate::phone_tab::PhoneTab;
 use crate::theme;
 
 type Answer<T> = Result<T, String>;
@@ -19,12 +18,12 @@ enum Msg {
     Installed(&'static str, Answer<String>),
     Drives(Answer<Vec<DriveRow>>),
     Connection(Answer<()>),
+    AiTest(Answer<String>),
 }
 
 /// Optional tools installed on this computer (checked in the background).
 #[derive(Clone)]
 struct Checks {
-    adb: Answer<String>,
     rsync: Answer<String>,
     ssh_keygen: Answer<()>,
 }
@@ -52,6 +51,9 @@ pub struct SettingsTab {
     drives: Option<Answer<Vec<DriveRow>>>,
     finding_drives: bool,
     connection: Option<Answer<()>>,
+    ai_test: Option<Answer<String>>,
+    ai_testing: bool,
+    show_ai_key: bool,
     status: crate::server_status::StatusWindow,
     /// Set by a button: the app starts itself again (new folders).
     pub restart_wanted: bool,
@@ -75,7 +77,6 @@ fn run_checks() -> Checks {
         Err(_) => Err("OpenSSH (ssh-keygen) isn't installed".into()),
     };
     Checks {
-        adb: localbeat_platform::phone::adb_version(),
         rsync,
         ssh_keygen,
     }
@@ -116,7 +117,6 @@ fn install(what: &'static str) -> Answer<String> {
     #[cfg(windows)]
     {
         match what {
-            "adb" => winget("Google.PlatformTools"),
             "rsync" => msys_rsync(),
             _ => Err(format!("nothing to install for {what}")),
         }
@@ -165,6 +165,9 @@ impl SettingsTab {
             drives: None,
             finding_drives: false,
             connection: None,
+            ai_test: None,
+            ai_testing: false,
+            show_ai_key: false,
             status: Default::default(),
             restart_wanted: false,
             open_invite_modal: false,
@@ -210,30 +213,60 @@ impl SettingsTab {
                     self.drives = Some(r);
                 }
                 Msg::Connection(r) => self.connection = Some(r),
+                Msg::AiTest(r) => {
+                    self.ai_testing = false;
+                    self.ai_test = Some(r);
+                }
             }
         }
         log
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, s: &Settings, prefs: &mut Prefs, phone: &mut PhoneTab) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, s: &Settings, prefs: &mut Prefs) {
         let ctx = ui.ctx().clone();
         if self.checks.is_none() {
             self.refresh_checks(&ctx);
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.appearance_card(ui, s, prefs);
+            ui.add_space(12.0);
             self.server_card(ui, s, prefs);
             ui.add_space(12.0);
             self.folders_card(ui, s, prefs);
             ui.add_space(12.0);
-            self.phone_card(ui, phone);
+            self.ai_card(ui, s, prefs);
             if prefs.is_admin() {
-                ui.add_space(12.0);
-                self.needs_card(ui, prefs);
+                if !prefs.server.is_local_loopback() {
+                    ui.add_space(12.0);
+                    self.needs_card(ui, prefs);
+                }
                 ui.add_space(12.0);
                 self.drives_card(ui, s);
             }
         });
         self.status.show(&ctx, &prefs.server);
+    }
+
+    fn appearance_card(&mut self, ui: &mut egui::Ui, s: &Settings, prefs: &mut Prefs) {
+        let p = theme::pal(ui);
+        theme::card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Appearance").font(theme::medium(16.0)).color(p.text));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Theme").color(p.dim));
+                ui.add_space(8.0);
+                for mode in config::ThemeMode::ALL {
+                    let selected = prefs.theme == mode;
+                    let kind = if selected { theme::Kind::Primary } else { theme::Kind::Secondary };
+                    if theme::button(ui, None, mode.label(), kind).clicked() && !selected {
+                        prefs.theme = mode;
+                        theme::set_mode(ui.ctx(), mode);
+                        let _ = prefs.save(s);
+                    }
+                }
+            });
+        });
     }
 
     fn server_card(&mut self, ui: &mut egui::Ui, s: &Settings, prefs: &mut Prefs) {
@@ -364,22 +397,135 @@ impl SettingsTab {
         });
     }
 
-    fn phone_card(&mut self, ui: &mut egui::Ui, phone: &mut PhoneTab) {
+    fn ai_card(&mut self, ui: &mut egui::Ui, s: &Settings, prefs: &mut Prefs) {
+        let ctx = ui.ctx().clone();
         let p = theme::pal(ui);
         theme::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Phone").font(theme::medium(16.0)).color(p.text));
-            match self.checks.as_ref().map(|c| &c.adb) {
-                Some(Ok(v)) => ui.small(format!("adb found ({v}): sync over USB, or Wi-Fi after pairing once.")),
-                Some(Err(_)) => ui.small("adb isn't installed: needed only for USB/Wi-Fi file sync."),
-                None => ui.small("…"),
-            };
-            phone.wireless_ui(ui);
-            let (status, error) = phone.status();
-            ui.small(status);
-            if let Some(e) = error {
-                ui.colored_label(theme::ERR, e);
+            ui.label(RichText::new("AI enrichment").font(theme::medium(16.0)).color(p.text));
+            ui.small("Automates song-level genres, moods, occasions, energy, tempo, vocal and familiarity tagging (new CD rips + bulk backfill).");
+            ui.add_space(6.0);
+
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                ui.add_sized([130.0, 24.0], egui::Label::new(RichText::new("Provider").color(p.dim)));
+                let prev = prefs.ai.provider;
+                egui::ComboBox::from_id_salt("settings-ai-provider")
+                    .selected_text(prefs.ai.provider.label())
+                    .show_ui(ui, |ui| {
+                        for kind in config::AiProviderKind::ALL {
+                            ui.selectable_value(&mut prefs.ai.provider, kind, kind.label());
+                        }
+                    });
+                if prefs.ai.provider != prev {
+                    prefs.ai.model = prefs.ai.provider.default_model().to_string();
+                    prefs.ai.base_url = prefs.ai.provider.default_base_url().to_string();
+                    self.ai_test = None;
+                    changed = true;
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.add_sized([130.0, 24.0], egui::Label::new(RichText::new("Model").color(p.dim)));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut prefs.ai.model)
+                            .hint_text(prefs.ai.provider.default_model())
+                            .desired_width(240.0),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                egui::ComboBox::from_id_salt("settings-ai-model-preset")
+                    .width(170.0)
+                    .selected_text("Presets")
+                    .show_ui(ui, |ui| {
+                        for preset in prefs.ai.provider.preset_models() {
+                            if ui.selectable_label(prefs.ai.model == *preset, *preset).clicked() {
+                                prefs.ai.model = (*preset).to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+
+            ui.horizontal(|ui| {
+                ui.add_sized([130.0, 24.0], egui::Label::new(RichText::new("API key").color(p.dim)));
+                let edit = egui::TextEdit::singleline(&mut prefs.ai.api_key)
+                    .password(!self.show_ai_key)
+                    .hint_text(if prefs.ai.provider == config::AiProviderKind::OpenAiCompat {
+                        "API key (leave blank for local Ollama)"
+                    } else {
+                        "Paste API key (saved locally in localbeat.json)"
+                    })
+                    .desired_width(340.0);
+                if ui.add(edit).changed() {
+                    changed = true;
+                }
+                let eye = if self.show_ai_key { "Hide" } else { "Show" };
+                if ui.small_button(eye).clicked() {
+                    self.show_ai_key = !self.show_ai_key;
+                }
+            });
+
+            if prefs.ai.provider == config::AiProviderKind::OpenAiCompat {
+                ui.horizontal(|ui| {
+                    ui.add_sized([130.0, 24.0], egui::Label::new(RichText::new("Base URL").color(p.dim)));
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut prefs.ai.base_url)
+                                .hint_text("https://api.openai.com/v1 or http://localhost:11434/v1")
+                                .desired_width(340.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
             }
+
+            ui.add_space(4.0);
+            if ui
+                .checkbox(&mut prefs.ai.auto_enrich_on_rip, "Auto-enrich newly ripped CDs before pushing to the music server")
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .checkbox(&mut prefs.ai.auto_apply_high_confidence, "Auto-apply high-confidence results (only queue exceptions for review)")
+                .changed()
+            {
+                changed = true;
+            }
+            if changed {
+                let _ = prefs.save(s);
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let can_test = prefs.ai.enabled() && !self.ai_testing;
+                if ui
+                    .add_enabled_ui(can_test, |ui| theme::button(ui, Some(theme::Icon::Refresh), "Test connection", theme::Kind::Secondary))
+                    .inner
+                    .clicked()
+                {
+                    let _ = prefs.save(s);
+                    self.ai_testing = true;
+                    self.ai_test = None;
+                    let ai = prefs.ai.clone();
+                    self.spawn(&ctx, move || Msg::AiTest(localbeat_core::ai_provider::test_connection(&ai).map_err(|e| format!("{e:#}"))));
+                }
+                if self.ai_testing {
+                    ui.spinner();
+                    ui.label("Testing…");
+                } else if let Some(res) = &self.ai_test {
+                    match res {
+                        Ok(msg) => ui.colored_label(theme::OK, msg),
+                        Err(e) => ui.colored_label(theme::WARN, e),
+                    };
+                }
+            });
         });
     }
 
@@ -398,9 +544,7 @@ impl SettingsTab {
             });
             let Some(c) = self.checks.clone() else { return };
             let linux = |pkg: &str| format!("Fedora: sudo dnf install {pkg}   Ubuntu: sudo apt install {pkg}");
-            let mut rows: Vec<(&'static str, &str, bool, String)> = vec![
-                ("adb", "adb: optional USB/Wi-Fi phone sync", c.adb.is_ok(), if cfg!(windows) { String::new() } else { linux("android-tools") }),
-            ];
+            let mut rows: Vec<(&'static str, &str, bool, String)> = Vec::new();
             if !prefs.server.is_local_loopback() {
                 rows.push(("rsync", "rsync: sending rips to a remote server", c.rsync.is_ok(), c.rsync.clone().err().unwrap_or_default()));
                 rows.push(("ssh", "OpenSSH: the key that sends rips", c.ssh_keygen.is_ok(), if cfg!(windows) { "Settings > System > Optional features > OpenSSH Client".into() } else { linux("openssh-clients") }));

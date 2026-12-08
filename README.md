@@ -9,8 +9,9 @@ A desktop music app for Linux and Windows, part of the LocalBeat suite
 - **Tag** from MusicBrainz (original dates, genres, cover art), and fix tags
   on older files by name or by sound (AcoustID)
 - **Play** the library (gapless, MPRIS media keys)
-- **Sync** Opus copies to an Android phone over USB (adb) or Wi-Fi (KDE
-  Connect)
+- **Keep** albums and playlists on your devices through
+  [LocalBeatServer](https://github.com/jimbo-yo/LocalBeatServer) (160 kbps
+  Opus, downloaded automatically over Wi-Fi)
 
 ## Build
 

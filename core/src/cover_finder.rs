@@ -209,15 +209,12 @@ fn search_cover_art_archive(artist: &str, album: &str) -> Result<Vec<CoverCandid
             artist.replace('"', "")
         )
     };
-    let url = format!(
-        "https://musicbrainz.org/ws/2/release-group/?query={}&limit=4&fmt=json",
-        url_encode(&q)
-    );
-    let mut resp = http::agent()
-        .get(&url)
-        .call()
-        .with_context(|| format!("searching MusicBrainz for {artist} - {album}"))?;
-    let val: Value = resp.body_mut().read_json()?;
+    let path = format!("release-group/?query={}&limit=4", url_encode(&q));
+    let Some(val) = http::musicbrainz(&path)
+        .with_context(|| format!("searching MusicBrainz for {artist} - {album}"))?
+    else {
+        return Ok(Vec::new());
+    };
     let Some(rgs) = val["release-groups"].as_array() else {
         return Ok(Vec::new());
     };

@@ -332,13 +332,23 @@ pub fn repair_disc(s: &Settings, album: &Path, cdtoc: &str, rejected: Option<&Pa
     Ok(out)
 }
 
-/// Writes `frames` to `dest` with `tag_source`'s tags (minus ACCURATERIP,
-/// plus a CTDBREPAIR note) and front cover. The new file is decoded and
-/// compared before an existing `dest` is moved to `backup`.
-fn write_track(dest: &Path, tag_source: &Path, frames: &[u32], note: &str, backup: &Path, compression: u32) -> Result<()> {
+/// Writes `frames` to `dest` with `tag_source`'s tags (minus `drop_keys`,
+/// plus `extra_tags`) and front cover. The new file is decoded and compared
+/// before an existing `dest` is moved to `backup`.
+fn write_track_with_tags(
+    dest: &Path,
+    tag_source: &Path,
+    frames: &[u32],
+    drop_keys: &[&str],
+    extra_tags: &[(&str, &str)],
+    backup: &Path,
+    compression: u32,
+) -> Result<()> {
     let mut tags = flacfile::read_tags(tag_source)?.tags;
-    tags.retain(|(k, _)| !k.eq_ignore_ascii_case("ACCURATERIP") && !k.eq_ignore_ascii_case("CTDBREPAIR"));
-    tags.push(("CTDBREPAIR".into(), note.into()));
+    tags.retain(|(k, _)| !drop_keys.iter().any(|d| k.eq_ignore_ascii_case(d)));
+    for &(k, v) in extra_tags {
+        tags.push((k.into(), v.into()));
+    }
     let cover = flacfile::read_pictures(tag_source)?.into_iter().find(|p| p.kind == 3).map(|p| {
         let (w, h) = imagesize::blob_size(&p.data).map(|s| (s.width as u32, s.height as u32)).unwrap_or((0, 0));
         flac_encode::Picture { mime: p.mime, data: p.data, width: w, height: h }
@@ -363,6 +373,20 @@ fn write_track(dest: &Path, tag_source: &Path, frames: &[u32], note: &str, backu
             .with_context(|| format!("moving the original to {}", keep.display()))?;
     }
     flac_encode::put_in_place(&tmp, dest).with_context(|| format!("putting {name} in place"))
+}
+
+/// Writes `frames` to `dest` with `tag_source`'s tags (minus ACCURATERIP,
+/// plus a CTDBREPAIR note) and front cover.
+fn write_track(dest: &Path, tag_source: &Path, frames: &[u32], note: &str, backup: &Path, compression: u32) -> Result<()> {
+    write_track_with_tags(
+        dest,
+        tag_source,
+        frames,
+        &["ACCURATERIP", "CTDBREPAIR", "LOCALBEAT_UNVERIFIED"],
+        &[("CTDBREPAIR", note)],
+        backup,
+        compression,
+    )
 }
 
 // ---------------------------------------------------------------- records
@@ -459,6 +483,219 @@ pub fn save_record(r: &DiscRepair, album: &Path, rejected: &Path, disc_suffix: &
     Ok(())
 }
 
+/// Result of checking a rejected track's audio for audible dropouts or silence.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AudioQuality {
+    /// True when the track has audible signal and no mid-track skipped-sector
+    /// silence dropouts (>= 1 CD sector of exact zeros).
+    pub audibly_clean: bool,
+    /// Number of mid-track all-zero dropout runs (>= 588 frames).
+    pub zero_gaps: usize,
+    /// Total duration of mid-track all-zero dropouts, in milliseconds.
+    pub zero_gap_ms: u64,
+    /// Longest single mid-track all-zero dropout, in milliseconds.
+    pub max_zero_gap_ms: u64,
+    /// True if the track has virtually no audible signal (unreadable/silent).
+    pub silent: bool,
+}
+
+impl AudioQuality {
+    /// Short human-readable summary for the Repairs page.
+    pub fn summary(&self) -> String {
+        if self.silent {
+            "unreadable (silent)".into()
+        } else if self.zero_gaps > 0 {
+            let secs = self.zero_gap_ms as f64 / 1000.0;
+            let noun = if self.zero_gaps == 1 { "dropout" } else { "dropouts" };
+            format!("{secs:.1} s missing ({} {noun})", self.zero_gaps)
+        } else {
+            "audibly clean".into()
+        }
+    }
+}
+
+/// Checks stereo 16-bit CD audio frames (`l | (r << 16)`) for audible signal
+/// and mid-track skipped-sector zero dropouts (>= 588 frames = 13.3 ms).
+pub fn check_audio_quality(frames: &[u32]) -> AudioQuality {
+    const SECTOR_FRAMES: usize = 588;
+    const MARGIN_FRAMES: usize = 3 * 44_100;
+    if frames.is_empty() {
+        return AudioQuality { audibly_clean: false, zero_gaps: 0, zero_gap_ms: 0, max_zero_gap_ms: 0, silent: true };
+    }
+    let mut abs_sum: u64 = 0;
+    for &f in frames {
+        let l = (f as i16).unsigned_abs() as u64;
+        let r = ((f >> 16) as i16).unsigned_abs() as u64;
+        abs_sum += l + r;
+    }
+    let mean_abs = abs_sum as f64 / (frames.len() as f64 * 2.0);
+    let silent = mean_abs < 20.0;
+
+    let margin = (frames.len() / 4).min(MARGIN_FRAMES);
+    let mid = &frames[margin..frames.len() - margin];
+    let mut zero_gaps = 0usize;
+    let mut zero_gap_frames = 0usize;
+    let mut max_zero_gap_frames = 0usize;
+    let mut run = 0usize;
+    for &f in mid {
+        if f == 0 {
+            run += 1;
+        } else {
+            if run >= SECTOR_FRAMES {
+                zero_gaps += 1;
+                zero_gap_frames += run;
+                max_zero_gap_frames = max_zero_gap_frames.max(run);
+            }
+            run = 0;
+        }
+    }
+    if run >= SECTOR_FRAMES {
+        zero_gaps += 1;
+        zero_gap_frames += run;
+        max_zero_gap_frames = max_zero_gap_frames.max(run);
+    }
+    let to_ms = |n: usize| (n as u64 * 1000) / 44_100;
+    AudioQuality {
+        audibly_clean: !silent && zero_gaps == 0,
+        zero_gaps,
+        zero_gap_ms: to_ms(zero_gap_frames),
+        max_zero_gap_ms: to_ms(max_zero_gap_frames),
+        silent,
+    }
+}
+
+/// Streams a CD-audio FLAC file directly (without buffering the whole track in
+/// memory) and checks it for silence and mid-track zero dropouts.
+pub fn check_flac_quality(path: &Path) -> Result<AudioQuality> {
+    const SECTOR_FRAMES: usize = 588;
+    const MARGIN_FRAMES: usize = 3 * 44_100;
+    let mut reader = claxon::FlacReader::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let info = reader.streaminfo();
+    if info.channels != 2 || info.bits_per_sample != 16 || info.sample_rate != 44_100 {
+        bail!("{}: not CD audio", path.display());
+    }
+    let total = info.samples.unwrap_or(0) as usize;
+    if total == 0 {
+        return Ok(AudioQuality { audibly_clean: false, zero_gaps: 0, zero_gap_ms: 0, max_zero_gap_ms: 0, silent: true });
+    }
+    let margin = (total / 4).min(MARGIN_FRAMES);
+    let mid_end = total.saturating_sub(margin);
+
+    let mut abs_sum: u64 = 0;
+    let mut zero_gaps = 0usize;
+    let mut zero_gap_frames = 0usize;
+    let mut max_zero_gap_frames = 0usize;
+    let mut run = 0usize;
+    let mut pos = 0usize;
+
+    let mut blocks = reader.blocks();
+    let mut buf = Vec::new();
+    while let Some(block) = blocks.read_next_or_eof(buf).with_context(|| format!("decoding {}", path.display()))? {
+        let dur = block.duration() as usize;
+        let ch0 = block.channel(0);
+        let ch1 = block.channel(1);
+        for i in 0..dur {
+            let l = ch0[i] as i16;
+            let r = ch1[i] as i16;
+            abs_sum += l.unsigned_abs() as u64 + r.unsigned_abs() as u64;
+            if pos >= margin && pos < mid_end {
+                if l == 0 && r == 0 {
+                    run += 1;
+                } else {
+                    if run >= SECTOR_FRAMES {
+                        zero_gaps += 1;
+                        zero_gap_frames += run;
+                        max_zero_gap_frames = max_zero_gap_frames.max(run);
+                    }
+                    run = 0;
+                }
+            }
+            pos += 1;
+        }
+        buf = block.into_buffer();
+    }
+    if run >= SECTOR_FRAMES {
+        zero_gaps += 1;
+        zero_gap_frames += run;
+        max_zero_gap_frames = max_zero_gap_frames.max(run);
+    }
+    let mean_abs = abs_sum as f64 / (pos.max(1) as f64 * 2.0);
+    let silent = mean_abs < 20.0;
+    let to_ms = |n: usize| (n as u64 * 1000) / 44_100;
+    Ok(AudioQuality {
+        audibly_clean: !silent && zero_gaps == 0,
+        zero_gaps,
+        zero_gap_ms: to_ms(zero_gap_frames),
+        max_zero_gap_ms: to_ms(max_zero_gap_frames),
+        silent,
+    })
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CachedQuality {
+    size: u64,
+    mtime: i64,
+    quality: AudioQuality,
+}
+
+fn file_sig(p: &Path) -> Option<(u64, i64)> {
+    let md = std::fs::metadata(p).ok()?;
+    let mtime = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    Some((md.len(), mtime))
+}
+
+fn load_quality_cache(dir: &Path) -> HashMap<String, CachedQuality> {
+    std::fs::read(dir.join("quality.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn save_quality_cache(dir: &Path, cache: &HashMap<String, CachedQuality>) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(cache) {
+        let _ = std::fs::write(dir.join("quality.json"), bytes);
+    }
+}
+
+/// Computes (and caches in `<rejected>/quality.json`) the audio-quality check
+/// for every missing track of `d` that has a rejected FLAC.
+pub fn check_disc_quality(d: &DamagedDisc) -> std::collections::BTreeMap<usize, AudioQuality> {
+    let mut cache = load_quality_cache(&d.rejected);
+    let mut dirty = false;
+    let mut flac_by_track: HashMap<usize, PathBuf> = HashMap::new();
+    if let Ok(rd) = std::fs::read_dir(&d.rejected) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("flac"))
+                && let Some(n) = flacfile::read_tags(&p).ok().and_then(|t| t.track_number())
+            {
+                flac_by_track.insert(n, p);
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for &(t, _) in &d.missing {
+        let Some(p) = flac_by_track.get(&t) else { continue };
+        let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        let sig = file_sig(p);
+        if let (Some((size, mtime)), Some(c)) = (sig, cache.get(&name))
+            && c.size == size
+            && c.mtime == mtime
+        {
+            out.insert(t, c.quality.clone());
+            continue;
+        }
+        if let Ok(q) = check_flac_quality(p) {
+            if let Some((size, mtime)) = sig {
+                cache.insert(name, CachedQuality { size, mtime, quality: q.clone() });
+                dirty = true;
+            }
+            out.insert(t, q);
+        }
+    }
+    if dirty {
+        save_quality_cache(&d.rejected, &cache);
+    }
+    out
+}
+
 /// A disc with leftovers in the rejected folder: tracks still missing (or,
 /// once all are in the album, leftovers to clear).
 #[derive(Debug, Clone)]
@@ -472,7 +709,21 @@ pub struct DamagedDisc {
     pub disc_suffix: String,
     /// Tracks not in the album yet, with how many reads are saved for each.
     pub missing: Vec<(usize, usize)>,
+    /// Audio-quality check for each missing track whose rejected FLAC was readable.
+    pub quality: std::collections::BTreeMap<usize, AudioQuality>,
+    /// Tracks already in the album that are tagged `ACCURATERIP=unverified`.
+    pub unverified_in_album: Vec<usize>,
     pub last: Option<RepairRecord>,
+}
+
+impl DamagedDisc {
+    /// Missing tracks whose rejected audio has no detected dropouts or silence.
+    pub fn clean_missing(&self) -> Vec<usize> {
+        self.missing
+            .iter()
+            .filter_map(|&(t, _)| self.quality.get(&t).filter(|q| q.audibly_clean).map(|_| t))
+            .collect()
+    }
 }
 
 /// Every disc in `<cache>/rejected`, from its rejected FLACs' tags.
@@ -498,10 +749,20 @@ pub fn damaged_discs(s: &Settings) -> Vec<DamagedDisc> {
         let album = s.flac_dir.join(crate::naming::safe_component(&artist)).join(crate::naming::safe_component(&title));
         // Tracks with a rejected copy or saved reads, minus those in the album now.
         let in_album = cdtoc.as_deref().map(|c| flacs_by_track(&album, c).unwrap_or_default()).unwrap_or_default();
+        let mut unverified_in_album: Vec<usize> = in_album
+            .iter()
+            .filter_map(|(&n, p)| {
+                let is_unv = flacfile::read_tags(p).ok()?.tag("ACCURATERIP").is_some_and(|v| v.eq_ignore_ascii_case("unverified"));
+                is_unv.then_some(n)
+            })
+            .collect();
+        unverified_in_album.sort_unstable();
         let mut tracks: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+        let mut flac_by_track: HashMap<usize, PathBuf> = HashMap::new();
         for p in &flacs {
             if let Some(n) = flacfile::read_tags(p).ok().and_then(|t| t.track_number()) {
                 tracks.entry(n).or_insert(0);
+                flac_by_track.insert(n, p.clone());
             }
         }
         if let Ok(rd) = std::fs::read_dir(dir.join("reads")) {
@@ -514,11 +775,131 @@ pub fn damaged_discs(s: &Settings) -> Vec<DamagedDisc> {
             }
         }
         let missing: Vec<(usize, usize)> = tracks.into_iter().filter(|(n, _)| !in_album.contains_key(n)).collect();
+        // Fast path: only read already-cached quality results here so the
+        // Repairs page opens immediately; uncached tracks are checked in the
+        // background via `check_disc_quality`.
+        let qcache = load_quality_cache(&dir);
+        let mut quality = std::collections::BTreeMap::new();
+        for &(t, _) in &missing {
+            if let Some(p) = flac_by_track.get(&t)
+                && let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned())
+                && let (Some((size, mtime)), Some(c)) = (file_sig(p), qcache.get(&name))
+                && c.size == size
+                && c.mtime == mtime
+            {
+                quality.insert(t, c.quality.clone());
+            }
+        }
         let last = std::fs::read(dir.join("repair.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        out.push(DamagedDisc { rejected: dir, album, artist, title, cdtoc, disc_suffix, missing, last });
+        out.push(DamagedDisc { rejected: dir, album, artist, title, cdtoc, disc_suffix, missing, quality, unverified_in_album, last });
     }
     out.sort_by(|a, b| (a.missing.is_empty(), &a.artist, &a.title).cmp(&(b.missing.is_empty(), &b.artist, &b.title)));
     out
+}
+
+/// Writes audibly-clean missing tracks of `d` into `d.album` tagged with
+/// `ACCURATERIP=unverified` and `LOCALBEAT_UNVERIFIED=<details>`.
+/// Uses multi-read bit voting (`ctdb_repair::vote_words_gaps`) when saved reads
+/// exist, falling back to the rejected FLAC otherwise. Saved reads are kept in
+/// `d.rejected` so a future re-rip or CUETools repair can still upgrade them.
+pub fn keep_unverified(s: &Settings, d: &DamagedDisc, tracks: &[usize]) -> Result<Vec<usize>> {
+    if tracks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rej_by_track: HashMap<usize, PathBuf> = HashMap::new();
+    for e in std::fs::read_dir(&d.rejected).with_context(|| format!("reading {}", d.rejected.display()))? {
+        let p = e?.path();
+        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("flac"))
+            && let Some(n) = flacfile::read_tags(&p).ok().and_then(|t| t.track_number())
+        {
+            rej_by_track.insert(n, p);
+        }
+    }
+    std::fs::create_dir_all(&d.album).with_context(|| format!("creating {}", d.album.display()))?;
+    let backup = s.cache_dir.join("repaired-originals").join(d.album.file_name().unwrap_or_default());
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let reads_root = d.rejected.join("reads");
+
+    let mut written = Vec::new();
+    let mut log_entries: Vec<(usize, String)> = Vec::new();
+    for &t in tracks {
+        let Some(rej_flac) = rej_by_track.get(&t) else {
+            continue;
+        };
+        let (_, rej_frames) = flacfile::read_cd_audio(rej_flac)?;
+        let len = rej_frames.len();
+
+        // Prefer bit-voted multi-read audio when saved reads exist and match length.
+        let reads_dir = reads_root.join(format!("track{t:02}"));
+        let (frames, note) = if reads_dir.is_dir() {
+            let mut paths: Vec<PathBuf> = std::fs::read_dir(&reads_dir)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "raw"))
+                .collect();
+            paths.sort();
+            let rs: Vec<Vec<u32>> = paths.iter().map(|p| read_raw(p)).collect::<Result<_>>()?;
+            if !rs.is_empty() && rs.iter().all(|r| r.len() == len) {
+                let gaps: Vec<Vec<(usize, usize)>> = paths
+                    .iter()
+                    .map(|p| {
+                        std::fs::read_to_string(p.with_extension("gaps"))
+                            .map(|txt| {
+                                txt.lines()
+                                    .filter_map(|l| {
+                                        let mut it = l.split_whitespace().map(|x| x.parse::<usize>());
+                                        Some((it.next()?.ok()?, it.next()?.ok()?))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                let (w, _doubts, _alts) = ctdb_repair::vote_words_gaps(&rs, &gaps);
+                let voted: Vec<u32> = w.as_chunks::<2>().0.iter().map(|x| x[0] as u32 | (x[1] as u32) << 16).collect();
+                (voted, format!("voted from {} reads, audibly clean ({today})", rs.len()))
+            } else {
+                (rej_frames, format!("kept unverified from rejected copy ({today})"))
+            }
+        } else {
+            (rej_frames, format!("kept unverified from rejected copy ({today})"))
+        };
+
+        let q = check_audio_quality(&frames);
+        if !q.audibly_clean {
+            continue;
+        }
+        let dest = d.album.join(rej_flac.file_name().context("file name")?);
+        std::fs::create_dir_all(&backup)?;
+        write_track_with_tags(
+            &dest,
+            rej_flac,
+            &frames,
+            &["ACCURATERIP", "CTDBREPAIR", "LOCALBEAT_UNVERIFIED"],
+            &[("ACCURATERIP", "unverified"), ("LOCALBEAT_UNVERIFIED", &note)],
+            &backup,
+            s.compression,
+        )?;
+        written.push(t);
+        log_entries.push((t, note));
+    }
+
+    if !written.is_empty() {
+        use std::io::Write;
+        let name = d.album.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(d.album.join(format!("{name}{}.log", d.disc_suffix))) {
+            let _ = writeln!(f, "== Kept unverified, {} ==", chrono::Local::now().format("%Y-%m-%d %H:%M"));
+            for (t, note) in &log_entries {
+                let _ = writeln!(f, "Track {t:>2}: {note}");
+            }
+            let _ = writeln!(f);
+        }
+        if crate::config::Prefs::load(s).server.enabled()
+            && let Ok(name) = crate::outbox::album_name(s, &d.album)
+        {
+            let _ = crate::outbox::Outbox::update(s, |o| o.add(&name));
+        }
+    }
+    Ok(written)
 }
 
 /// Removes a disc's rejected folder (leftovers of tracks now in the album).
@@ -527,4 +908,115 @@ pub fn clear_leftovers(d: &DamagedDisc) -> Result<()> {
         bail!("tracks are still missing: keep their reads");
     }
     std::fs::remove_dir_all(&d.rejected).with_context(|| format!("removing {}", d.rejected.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(frames: usize) -> Vec<u32> {
+        (0..frames)
+            .map(|i| {
+                let s = ((i as f64 * 0.05).sin() * 8000.0) as i16;
+                (s as u16 as u32) | ((s as u16 as u32) << 16)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn audio_quality_clean_with_lead_in_and_out_silence() {
+        let mut f = vec![0u32; 44_100]; // 1s lead-in silence
+        f.extend(tone(44_100 * 10));
+        f.extend(vec![0u32; 44_100]); // 1s lead-out silence
+        let q = check_audio_quality(&f);
+        assert!(q.audibly_clean);
+        assert!(!q.silent);
+        assert_eq!(q.zero_gaps, 0);
+    }
+
+    #[test]
+    fn audio_quality_detects_mid_track_sector_dropout() {
+        let mut f = tone(44_100 * 10);
+        // 2-sector dropout (1176 frames ≈ 26 ms) in the middle.
+        for x in &mut f[44_100 * 5..44_100 * 5 + 1176] {
+            *x = 0;
+        }
+        let q = check_audio_quality(&f);
+        assert!(!q.audibly_clean);
+        assert!(!q.silent);
+        assert_eq!(q.zero_gaps, 1);
+        assert_eq!(q.max_zero_gap_ms, 26);
+    }
+
+    #[test]
+    fn audio_quality_detects_silent_track() {
+        let f = vec![0u32; 44_100 * 5];
+        let q = check_audio_quality(&f);
+        assert!(!q.audibly_clean);
+        assert!(q.silent);
+    }
+
+    #[test]
+    fn keep_unverified_votes_reads_and_tags_unverified() {
+        let root = std::env::temp_dir().join(format!("localbeat-test-keep-unverified-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let s = Settings {
+            flac_dir: root.join("FLAC"),
+            misc_dir: root.join("Misc"),
+            cache_dir: root.join("cache"),
+            config_dir: root.join("config"),
+            compression: 0,
+            ..Settings::load()
+        };
+        let rej = s.rejected_dir().join("Artist - Album");
+        let album = s.flac_dir.join("Artist").join("Album");
+        std::fs::create_dir_all(rej.join("reads").join("track01")).unwrap();
+        let frames = tone(44_100 * 6);
+        let rej_flac = rej.join("01. Artist - Song.flac");
+        let tags = vec![
+            ("ARTIST".into(), "Artist".into()),
+            ("ALBUMARTIST".into(), "Artist".into()),
+            ("ALBUM".into(), "Album".into()),
+            ("TITLE".into(), "Song".into()),
+            ("TRACKNUMBER".into(), "1".into()),
+        ];
+        flac_encode::write_flac(&rej_flac, &frames, &tags, None, 0).unwrap();
+
+        // Write 3 reads: 2 clean, 1 with a corrupted sample; voter should pick the clean ones.
+        let write_raw = |p: PathBuf, data: &[u32]| {
+            let bytes: Vec<u8> = data.iter().flat_map(|f| f.to_le_bytes()).collect();
+            std::fs::write(p, bytes).unwrap();
+        };
+        write_raw(rej.join("reads/track01/read1.raw"), &frames);
+        write_raw(rej.join("reads/track01/read2.raw"), &frames);
+        let mut bad = frames.clone();
+        bad[1000] ^= 0xFFFF_FFFF;
+        write_raw(rej.join("reads/track01/read3.raw"), &bad);
+
+        let disc = DamagedDisc {
+            rejected: rej.clone(),
+            album: album.clone(),
+            artist: "Artist".into(),
+            title: "Album".into(),
+            cdtoc: None,
+            disc_suffix: String::new(),
+            missing: vec![(1, 3)],
+            quality: [(1, check_audio_quality(&frames))].into_iter().collect(),
+            unverified_in_album: Vec::new(),
+            last: None,
+        };
+        let written = keep_unverified(&s, &disc, &[1]).unwrap();
+        assert_eq!(written, vec![1]);
+
+        let dest = album.join("01. Artist - Song.flac");
+        assert!(dest.is_file());
+        let ftags = flacfile::read_tags(&dest).unwrap();
+        assert_eq!(ftags.tag("ACCURATERIP"), Some("unverified"));
+        assert!(ftags.tag("LOCALBEAT_UNVERIFIED").is_some_and(|v| v.contains("voted from 3 reads")));
+        let (_, decoded) = flacfile::read_cd_audio(&dest).unwrap();
+        assert_eq!(decoded, frames);
+        // Saved reads are preserved so a later re-rip or CTDB repair can still upgrade it.
+        assert!(rej.join("reads/track01/read1.raw").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

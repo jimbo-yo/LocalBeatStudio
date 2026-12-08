@@ -37,7 +37,7 @@ pub enum Origin {
 }
 
 /// Bump when `Song` reads new tag fields so cached entries re-read once.
-const TAG_SCHEMA: u8 = 1;
+const TAG_SCHEMA: u8 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Song {
@@ -69,7 +69,25 @@ pub struct Song {
     /// All MOOD values.
     #[serde(default)]
     pub moods: Vec<String>,
-    /// `LOCALBEAT_AI_ENRICHED` marker (e.g. `"v1"`), if AI-enriched.
+    /// `LOCALBEAT_ENERGY`: "Low", "Medium", or "High".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy: Option<String>,
+    /// `LOCALBEAT_TEMPO`: "Slow", "Mid", or "Fast".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tempo: Option<String>,
+    /// `LOCALBEAT_VOCAL`: "Vocal", "Instrumental", or "Spoken".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vocal: Option<String>,
+    /// `LOCALBEAT_FAMILIARITY`: "Hit", "Album cut", or "Deep cut".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub familiarity: Option<String>,
+    /// `LOCALBEAT_OCCASION`: multi-value setting/activity tags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub occasions: Vec<String>,
+    /// `LOCALBEAT_SONG_YEAR`: original recording year when different from album year.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_year: Option<u16>,
+    /// `LOCALBEAT_AI_ENRICHED` marker (e.g. `"v1"`, `"v2"`), if AI-enriched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_enriched: Option<String>,
     pub seconds: f64,
@@ -483,6 +501,12 @@ fn fallback_song(p: &Path, origin: Origin, size: u64, mtime: i64, ctime: i64, ct
         genre: None,
         genres: Vec::new(),
         moods: Vec::new(),
+        energy: None,
+        tempo: None,
+        vocal: None,
+        familiarity: None,
+        occasions: Vec::new(),
+        song_year: None,
         ai_enriched: None,
         seconds: 0.0,
         codec: p.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default(),
@@ -549,7 +573,14 @@ fn read_song(p: &Path, origin: Origin, size: u64, mtime: i64, ctime: i64, ctime_
         song.year = original.or_else(|| tag.date().map(|d| d.year)).filter(|&y| y > 0);
         song.picture = !tag.pictures().is_empty();
     }
-    song.ai_enriched = crate::ai_enrich::read_ai_enriched_path(p, tf.file_type());
+    let custom = crate::ai_enrich::read_custom_tags_path(p, tf.file_type());
+    song.energy = custom.energy;
+    song.tempo = custom.tempo;
+    song.vocal = custom.vocal;
+    song.familiarity = custom.familiarity;
+    song.occasions = custom.occasions;
+    song.song_year = custom.song_year;
+    song.ai_enriched = custom.ai_enriched;
     // iTunes keeps the art outside the file sometimes; a picture in any tag counts.
     song.picture |= tf.tags().iter().any(|t| !t.pictures().is_empty());
     Ok(song)
@@ -585,6 +616,7 @@ pub fn song_details(path: &Path) -> Vec<(String, String)> {
     add("Release country", free("RELEASECOUNTRY"));
     add("ISRC", get(ItemKey::Isrc));
     add("AccurateRip", free("ACCURATERIP"));
+    add("Unverified", free("LOCALBEAT_UNVERIFIED"));
     add("CUETools repair", free("CTDBREPAIR"));
     add("MusicBrainz release", get(ItemKey::MusicBrainzReleaseId));
     add("MusicBrainz recording", get(ItemKey::MusicBrainzRecordingId));
