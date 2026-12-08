@@ -1975,7 +1975,9 @@ impl LibraryUi {
                 self.mode_marks(ui, &sh, &rp, 2.0);
             });
             ui.horizontal(|ui| {
-                let dur = s.duration.unwrap_or(0.0);
+                // Paused or not started yet (a queue restored at start), the player
+                // knows no length: use the library's.
+                let dur = s.duration.or_else(|| song.as_ref().map(|(_, x)| x.seconds).filter(|&d| d > 0.0)).unwrap_or(0.0);
                 let pos = self.seek_preview.map(|f| f as f64 * dur).unwrap_or(s.position);
                 let label = |t: f64| egui::RichText::new(mmss(t)).font(egui::FontId::monospace(12.0)).color(p.dim);
                 ui.label(label(pos));
@@ -2088,7 +2090,9 @@ impl LibraryUi {
             // Seek bar, full width of the cover.
             ui.horizontal(|ui| {
                 ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                let dur = s.duration.unwrap_or(0.0);
+                // Paused or not started yet (a queue restored at start), the player
+                // knows no length: use the library's.
+                let dur = s.duration.or_else(|| Some(x.seconds).filter(|&d| d > 0.0)).unwrap_or(0.0);
                 let pos = self.seek_preview.map(|f| f as f64 * dur).unwrap_or(s.position);
                 let label = |t: f64| egui::RichText::new(mmss(t)).font(egui::FontId::monospace(12.5)).color(p.dim);
                 ui.label(label(pos));
