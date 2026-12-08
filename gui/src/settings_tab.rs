@@ -228,6 +228,8 @@ impl SettingsTab {
             self.refresh_checks(&ctx);
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.appearance_card(ui, s, prefs);
+            ui.add_space(12.0);
             self.server_card(ui, s, prefs);
             ui.add_space(12.0);
             self.folders_card(ui, s, prefs);
@@ -243,6 +245,28 @@ impl SettingsTab {
             }
         });
         self.status.show(&ctx, &prefs.server);
+    }
+
+    fn appearance_card(&mut self, ui: &mut egui::Ui, s: &Settings, prefs: &mut Prefs) {
+        let p = theme::pal(ui);
+        theme::card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Appearance").font(theme::medium(16.0)).color(p.text));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Theme").color(p.dim));
+                ui.add_space(8.0);
+                for mode in config::ThemeMode::ALL {
+                    let selected = prefs.theme == mode;
+                    let kind = if selected { theme::Kind::Primary } else { theme::Kind::Secondary };
+                    if theme::button(ui, None, mode.label(), kind).clicked() && !selected {
+                        prefs.theme = mode;
+                        theme::set_mode(ui.ctx(), mode);
+                        let _ = prefs.save(s);
+                    }
+                }
+            });
+        });
     }
 
     fn server_card(&mut self, ui: &mut egui::Ui, s: &Settings, prefs: &mut Prefs) {

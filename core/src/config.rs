@@ -96,6 +96,46 @@ pub struct Prefs {
     pub folders: Folders,
     /// AI genre/mood/attribute enrichment API settings (docs/adr/0001-song-level-ai-enrichment.md).
     pub ai: AiPrefs,
+    /// UI theme preference (System / Dark / Light).
+    pub theme: ThemeMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub const ALL: [ThemeMode; 3] = [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::System => "Follow system",
+            ThemeMode::Dark => "Dark",
+            ThemeMode::Light => "Light",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "system" => Some(ThemeMode::System),
+            "dark" => Some(ThemeMode::Dark),
+            "light" => Some(ThemeMode::Light),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -289,6 +329,7 @@ impl Default for Prefs {
             role: None,
             folders: Folders::default(),
             ai: AiPrefs::default(),
+            theme: ThemeMode::default(),
         }
     }
 }
@@ -371,6 +412,11 @@ impl Prefs {
                 .get("ai")
                 .and_then(|x| serde_json::from_value::<AiPrefs>(x.clone()).ok())
                 .unwrap_or_default(),
+            theme: v
+                .get("theme")
+                .and_then(|x| x.as_str())
+                .and_then(ThemeMode::parse)
+                .unwrap_or_default(),
         }
     }
 
@@ -401,6 +447,7 @@ impl Prefs {
         let path = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         v["folders"] = serde_json::json!({"flac": path(&self.folders.flac), "misc": path(&self.folders.misc)});
         v["ai"] = serde_json::to_value(&self.ai)?;
+        v["theme"] = self.theme.as_str().into();
         v["last_space"] = match &self.last_space {
             Some((total, free, music, date)) => serde_json::json!({"total": total, "free": free, "music": music, "date": date}),
             None => serde_json::Value::Null,
@@ -524,6 +571,7 @@ mod tests {
                 auto_enrich_on_rip: true,
                 auto_apply_high_confidence: true,
             },
+            theme: ThemeMode::Dark,
         };
         p.save(&s).unwrap();
         assert_eq!(Prefs::load(&s), p);

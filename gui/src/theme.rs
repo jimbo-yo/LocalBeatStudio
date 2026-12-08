@@ -156,6 +156,15 @@ fn load_fonts(ctx: &egui::Context) {
 
 // ---------------------------------------------------------------- style
 
+pub fn set_mode(ctx: &egui::Context, mode: localbeat_core::config::ThemeMode) {
+    let pref = match mode {
+        localbeat_core::config::ThemeMode::System => egui::ThemePreference::System,
+        localbeat_core::config::ThemeMode::Dark => egui::ThemePreference::Dark,
+        localbeat_core::config::ThemeMode::Light => egui::ThemePreference::Light,
+    };
+    ctx.set_theme(pref);
+}
+
 pub fn apply(ctx: &egui::Context) {
     load_fonts(ctx);
     ctx.all_styles_mut(|style| {

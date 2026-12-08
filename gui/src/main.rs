@@ -289,6 +289,7 @@ impl App {
         let library = library_ui::LibraryUi::new(&settings, &ctx, hwnd);
         // A new install (no settings file yet) opens on the Welcome screen.
         let first_run = !Prefs::exists(&settings);
+        theme::set_mode(&ctx, prefs.theme);
         let mut app = App {
             library,
             pusher,
