@@ -46,6 +46,13 @@ pub const MP4_FAMILIARITY_KEY: &str = "----:com.apple.iTunes:LOCALBEAT_FAMILIARI
 pub const MP4_OCCASION_KEY: &str = "----:com.apple.iTunes:LOCALBEAT_OCCASION";
 pub const MP4_SONG_YEAR_KEY: &str = "----:com.apple.iTunes:LOCALBEAT_SONG_YEAR";
 pub const DEFAULT_BATCH_SIZE: usize = 5;
+/// Most subgenres an album or song may carry (the AI is asked for 1–2). More
+/// is a broken proposal (2026-12-08: a few songs got almost every subgenre).
+pub const MAX_SUBGENRES: usize = 3;
+
+fn too_many_subgenres(n: usize) -> Option<String> {
+    (n > MAX_SUBGENRES).then(|| format!("{n} subgenres: keep at most {MAX_SUBGENRES}"))
+}
 pub const DEFAULT_API_CHUNK_ALBUMS: usize = 3;
 pub const DEFAULT_API_CHUNK_SONGS: usize = 45;
 
@@ -552,6 +559,9 @@ impl SongProposal {
             self.christmas = Some(true);
             self.subgenres.retain(|s| !s.eq_ignore_ascii_case("Christmas"));
         }
+        if let Some(w) = too_many_subgenres(self.subgenres.len()) {
+            self.warnings.push(format!("song: {w}"));
+        }
         for m in &mut self.moods {
             if let Some(c) = tax.canonical_mood(m) {
                 *m = c.to_string();
@@ -705,6 +715,9 @@ impl Proposal {
             self.christmas = true;
             self.subgenres.retain(|s| !s.eq_ignore_ascii_case("Christmas"));
         }
+        if let Some(w) = too_many_subgenres(self.subgenres.len()) {
+            self.warnings.push(w);
+        }
         for m in &mut self.moods {
             if let Some(c) = tax.canonical_mood(m) {
                 *m = c.to_string();
@@ -716,6 +729,17 @@ impl Proposal {
         for s in &mut self.songs {
             s.revalidate(tax);
         }
+    }
+
+    /// Why this proposal must not be written: an album or song with more than
+    /// [`MAX_SUBGENRES`] subgenres. Checked again when applying, whatever the
+    /// review queue says.
+    pub fn subgenre_problem(&self) -> Option<String> {
+        let count = |subs: &[String]| subs.iter().filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("Christmas")).count();
+        if let Some(w) = too_many_subgenres(count(&self.subgenres)) {
+            return Some(format!("the album has {w}"));
+        }
+        self.songs.iter().find_map(|s| too_many_subgenres(count(&s.subgenres)).map(|w| format!("“{}” has {w}", s.title)))
     }
 
     pub fn has_any_flag(&self) -> bool {
@@ -2075,6 +2099,35 @@ mod tests {
             make("Miles Davis", "Kind of Blue", "So What", 1959, &["Jazz", "Cool & Modal Jazz"], Some("v2")),
         ];
         Library::build(songs, &mut ScanStats::default())
+    }
+
+    #[test]
+    fn too_many_subgenres_warns_and_blocks_applying() {
+        let lib = test_lib();
+        let tax = Taxonomy::default_v2();
+        let mut pending = PendingStore::default();
+        let id = album_id(&lib.albums.iter().find(|a| a.title == "Kind of Blue").unwrap().key);
+        let every: Vec<String> = tax.all_subgenres().iter().map(|s| format!("\"{s}\"")).collect();
+        let reply = format!(
+            "{{\"albums\": [{{\"id\": \"{id}\", \"broad_genre\": \"Jazz\", \"subgenres\": [{}], \"confidence\": \"high\", \"songs\": [{{\"title\": \"So What\", \"moods\": [\"Chill\"], \"confidence\": \"high\"}}]}}]}}",
+            every.join(", ")
+        );
+        import_response(&reply, &lib, &tax, &mut pending).unwrap();
+        let p = &pending.items[&id];
+        assert!(p.warnings.iter().any(|w| w.contains("keep at most 3")), "{:?}", p.warnings);
+        assert!(p.needs_attention());
+        assert!(p.subgenre_problem().unwrap().starts_with("the album has"));
+
+        // Three is fine; a song override with four is not.
+        let mut ok = p.clone();
+        ok.subgenres = vec!["Cool & Modal Jazz".into(), "Vocal Jazz".into(), "Smooth Jazz".into()];
+        ok.revalidate(&tax);
+        assert!(ok.subgenre_problem().is_none());
+        assert!(!ok.warnings.iter().any(|w| w.contains("subgenres")));
+        ok.songs[0].subgenres = vec!["Cool & Modal Jazz".into(), "Vocal Jazz".into(), "Smooth Jazz".into(), "Jazz Fusion".into()];
+        ok.revalidate(&tax);
+        assert!(ok.songs[0].warnings.iter().any(|w| w.contains("keep at most 3")));
+        assert!(ok.subgenre_problem().unwrap().contains("So What"));
     }
 
     #[test]

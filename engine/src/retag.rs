@@ -315,6 +315,10 @@ pub fn apply_proposals(
     let mut missing_notes = Vec::new();
 
     for p in proposals {
+        if let Some(why) = p.subgenre_problem() {
+            missing_notes.push(format!("{} — {}: not applied, {why}", p.artist, p.album));
+            continue;
+        }
         let Some(album) = by_key.get(p.album_key.as_str()) else {
             missing_notes.push(format!(
                 "{} — {}: not in the current library",
