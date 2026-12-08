@@ -121,7 +121,7 @@ impl LibraryUi {
             ui.horizontal(|ui| {
                 theme::section_label(ui, "Recently added");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let see_all = ui.add(egui::Label::new(RichText::new("See all").color(theme::prism_at(0.3))).sense(Sense::click()));
+                    let see_all = ui.add(egui::Label::new(RichText::new("See all").color(theme::link(ui))).sense(Sense::click()));
                     if see_all.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -663,7 +663,7 @@ enum Tint {
     Plain,
     /// Moods are tinted, as on the phone.
     Mood,
-    /// Occasions and familiarity chips use a complementary Prism hue.
+    /// Moods are sage, occasions and familiarity clay.
     Occasion,
 }
 
@@ -671,8 +671,8 @@ enum Tint {
 fn chip(ui: &mut egui::Ui, text: &str, tint: Tint, on: bool) -> egui::Response {
     let p = theme::pal(ui);
     let accent = match tint {
-        Tint::Mood => theme::prism_at(0.75),
-        Tint::Occasion => theme::prism_at(0.45),
+        Tint::Mood => theme::SAGE,
+        Tint::Occasion => theme::CLAY,
         Tint::Plain => theme::ACCENT,
     };
     let (fill, stroke, color) = if on {

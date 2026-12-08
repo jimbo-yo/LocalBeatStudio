@@ -7,6 +7,11 @@ built, committed and installed, and stands on its own.
 
 ## Design language: "Prism"
 
+> **Superseded 2026-12-08:** the colours below were replaced across the suite by
+> "Listening Room" (walnut ground, felt-green sidebar and player bar, brass only
+> on play actions and what is playing, no gradients or glows); see `theme.rs`
+> and the phone app's `ui/Theme.kt`. Layout notes here still apply.
+
 Dark-first (light variant kept), inspired by light on a CD's data side.
 
 - Ink backgrounds: base #0B0C14, content #10121C, cards #171A28, hover
