@@ -22,7 +22,8 @@ Dark-first (light variant kept), inspired by light on a CD's data side.
 - States: mint #3DDC97 ok, amber #FFB547 warning, coral #FF6B6B error
 - Vector-drawn icons (play, pause, next, prev, stop, eject, shuffle, repeat,
   volume, queue) instead of emoji glyphs
-- System fonts loaded at runtime (Cantarell / Noto Sans on Linux, Segoe UI on
+- (Since 2026-12-08: Figtree bundled, as on the phone; system fonts are only
+  the fallback for scripts Figtree lacks.) System fonts loaded at runtime (Cantarell / Noto Sans on Linux, Segoe UI on
   Windows), egui default as fallback
 - Album pages tinted with the cover's dominant colour
 
