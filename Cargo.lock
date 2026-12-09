@@ -2693,6 +2693,7 @@ dependencies = [
  "localbeat-engine",
  "localbeat-platform",
  "localbeat-player",
+ "pollster",
  "qrcode",
  "raw-window-handle",
  "serde",

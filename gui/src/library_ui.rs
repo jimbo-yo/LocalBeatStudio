@@ -61,6 +61,7 @@ struct NameDialog {
 enum NowTab {
     Queue,
     Details,
+    Visualizer,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -129,6 +130,25 @@ struct Session {
     repeat: bool,
     #[serde(default)]
     repeat_one: bool,
+    /// The visualizer's style, and whether it changes by itself.
+    #[serde(default)]
+    viz_mode: crate::visualizer::Mode,
+    #[serde(default)]
+    viz_cycle: bool,
+}
+
+/// The visualizer filling the window (or the whole monitor).
+struct Stage {
+    /// When it opened (the key hint shows for a few seconds).
+    opened: f64,
+    /// The song the card was shown for, and when.
+    card: Option<(PathBuf, f64)>,
+    /// When the style last changed (auto-cycle; the style's name shows briefly).
+    styled: f64,
+    /// A short message (auto-cycle on/off) and when it was given.
+    note: Option<(String, f64)>,
+    /// The stage made the window full screen (undone on leaving).
+    fullscreen: bool,
 }
 
 /// The LocalBeat server, as the library sees it.
@@ -201,6 +221,14 @@ pub struct LibraryUi {
     queue_drag: Option<usize>,
     volume: f32,
     seek_preview: Option<f32>,
+    /// Live spectrum bars and the songs' waveforms for the seek bar.
+    viz: crate::visualizer::Visualizer,
+    waves: crate::visualizer::Waveforms,
+    stage: Option<Stage>,
+    /// Auto-cycle: a new style for every song, and every minute on the stage.
+    viz_cycle: bool,
+    /// The song the visualizer last saw (auto-cycle on a new song).
+    viz_song: Option<PathBuf>,
     sort: AlbumSort,
     /// The last status, to notice the end of the queue (repeat).
     last: Status,
@@ -283,10 +311,15 @@ impl LibraryUi {
             queue_drag: None,
             volume,
             seek_preview: None,
+            viz: crate::visualizer::Visualizer::with_mode(session.viz_mode),
+            waves: Default::default(),
+            stage: None,
+            viz_cycle: session.viz_cycle,
+            viz_song: None,
             sort: AlbumSort::Artist,
             last: Status::default(),
             actions: Vec::new(),
-            log: media_err.into_iter().collect(),
+            log: media_err.into_iter().chain([crate::viz_gpu::status_line()]).collect(),
             demo: None,
             bar_top: None,
             saved: Some(session),
@@ -629,6 +662,8 @@ impl LibraryUi {
         if self.scan.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+        let now = ctx.input(|i| i.time);
+        self.viz_follow_song(&s.path, now);
         self.last = s;
         std::mem::take(&mut self.log)
     }
@@ -645,6 +680,8 @@ impl LibraryUi {
             shuffle: self.shuffle,
             repeat: self.repeat == Repeat::All,
             repeat_one: self.repeat == Repeat::One,
+            viz_mode: self.viz.mode,
+            viz_cycle: self.viz_cycle,
         };
         if self.saved.as_ref() == Some(&session) {
             return;
@@ -677,12 +714,25 @@ impl LibraryUi {
                 self.play(lib.albums[ok].songs.clone(), 3);
                 self.queue_open = true;
             }
-            "now" | "now-details" => {
+            "now" | "now-details" | "now-viz" => {
                 self.play(lib.albums[ok].songs.clone(), 3);
                 self.open_now();
                 if demo == "now-details" {
                     self.now_tab = NowTab::Details;
                 }
+                if demo == "now-viz" {
+                    self.now_tab = NowTab::Visualizer;
+                }
+            }
+            "stage" | "stage-particles" | "stage-liquid" => {
+                self.play(lib.albums[ok].songs.clone(), 3);
+                if demo == "stage-particles" {
+                    self.viz.mode = crate::visualizer::Mode::Particles;
+                }
+                if demo == "stage-liquid" {
+                    self.viz.mode = crate::visualizer::Mode::Liquid;
+                }
+                self.open_stage(false);
             }
             "search" => {
                 self.search = "love".into();
@@ -700,6 +750,14 @@ impl LibraryUi {
     /// Space, arrows, Alt+Left/Right, Esc, Ctrl+F (when no text field has the keyboard).
     pub fn keyboard(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if self.stage.is_some() {
+            self.stage_keys(ctx);
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) && self.last.path.is_some() {
+            self.open_stage(true);
             return;
         }
         let no_modal = self.remove_dialog.is_none() && self.name_dialog.is_none() && self.confirm_delete.is_none();
@@ -1849,6 +1907,185 @@ impl LibraryUi {
         }
     }
 
+    // ------------------------------------------------------------ stage
+
+    /// The visualizer is filling the window (main.rs draws only it).
+    pub fn stage_open(&self) -> bool {
+        self.stage.is_some()
+    }
+
+    /// Opens the visualizer over everything; `monitor`: the whole screen too.
+    fn open_stage(&mut self, monitor: bool) {
+        let Some(ctx) = self.ctx.clone() else { return };
+        let now = ctx.input(|i| i.time);
+        self.stage = Some(Stage { opened: now, card: None, styled: now, note: None, fullscreen: false });
+        if monitor {
+            self.stage_fullscreen(&ctx);
+        }
+    }
+
+    fn close_stage(&mut self, ctx: &egui::Context) {
+        if let Some(st) = self.stage.take()
+            && st.fullscreen
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+    }
+
+    /// Whole monitor on / off (the stage stays either way).
+    fn stage_fullscreen(&mut self, ctx: &egui::Context) {
+        if let Some(st) = &mut self.stage {
+            st.fullscreen = !st.fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(st.fullscreen));
+        }
+    }
+
+    fn set_style(&mut self, mode: crate::visualizer::Mode, now: f64) {
+        self.viz.mode = mode;
+        if let Some(st) = &mut self.stage {
+            st.styled = now;
+        }
+    }
+
+    /// Esc, F / F11, Space, ←/→ seek, ↑/↓ or 1-5 style, C auto-cycle.
+    fn stage_keys(&mut self, ctx: &egui::Context) {
+        use egui::Key;
+        let (now, esc, full, space, left, right, up, down, cycle, pick) = ctx.input(|i| {
+            let k = |key| i.key_pressed(key);
+            let pick = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5].iter().position(|&n| k(n));
+            (i.time, k(Key::Escape), k(Key::F) || k(Key::F11), k(Key::Space), k(Key::ArrowLeft), k(Key::ArrowRight), k(Key::ArrowUp), k(Key::ArrowDown), k(Key::C), pick)
+        });
+        if esc {
+            self.close_stage(ctx);
+            return;
+        }
+        if full {
+            self.stage_fullscreen(ctx);
+        }
+        if space {
+            self.player.toggle();
+        }
+        let pos = self.last.position;
+        if left {
+            self.player.seek((pos - 10.0).max(0.0));
+        }
+        if right {
+            self.player.seek(pos + 10.0);
+        }
+        if up || down {
+            self.set_style(self.viz.mode.step(if up { -1 } else { 1 }), now);
+        }
+        if let Some(i) = pick {
+            if let Some(&m) = crate::visualizer::Mode::available().get(i) {
+                self.set_style(m, now);
+            }
+        }
+        if cycle {
+            self.viz_cycle = !self.viz_cycle;
+            let text = if self.viz_cycle { "Auto-cycle on: a new style for every song" } else { "Auto-cycle off" };
+            if let Some(st) = &mut self.stage {
+                st.note = Some((text.into(), now));
+            }
+        }
+    }
+
+    /// A new song: the next style, if auto-cycle is on.
+    fn viz_follow_song(&mut self, path: &Option<PathBuf>, now: f64) {
+        if *path == self.viz_song {
+            return;
+        }
+        if self.viz_cycle && self.viz_song.is_some() && path.is_some() {
+            self.set_style(self.viz.mode.step(1), now);
+        }
+        self.viz_song = path.clone();
+    }
+
+    /// The stage: the visualizer over the whole window, the song's card when
+    /// it changes, the key hint at first. Double-click: whole monitor.
+    pub fn stage_ui(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.max_rect();
+        let resp = ui.allocate_rect(rect, Sense::click());
+        let now = ui.input(|i| i.time);
+        let lib = self.lib.clone();
+        let song = self.now().and_then(|i| Some((i, lib.as_ref()?.songs.get(i)?.clone())));
+        let album = song.as_ref().and_then(|(i, _)| lib.as_ref()?.albums.iter().position(|a| a.songs.contains(i)));
+        let accent = album.zip(lib.as_ref()).and_then(|(a, l)| self.covers.get(l, a, 256)).map(|c| c.accent);
+        self.viz.big(ui, &self.player, rect, accent, false);
+        if resp.double_clicked() {
+            let ctx = ui.ctx().clone();
+            self.stage_fullscreen(&ctx);
+        }
+        if self.viz_cycle && self.last.state == State::Playing && self.stage.as_ref().is_some_and(|st| now - st.styled > 60.0) {
+            self.set_style(self.viz.mode.step(1), now);
+        }
+        let Some(st) = &mut self.stage else { return };
+        if song.as_ref().map(|(_, x)| &x.path) != st.card.as_ref().map(|(p, _)| p) {
+            st.card = song.as_ref().map(|(_, x)| (x.path.clone(), now));
+        }
+        // 0 → 1 over 0.4 s, held, back to 0 over a second.
+        let shown = |since: f64, hold: f64| -> f32 {
+            let age = now - since;
+            (if age < 0.4 { age / 0.4 } else if age < hold { 1.0 } else { 1.0 - (age - hold) } as f32).clamp(0.0, 1.0)
+        };
+        let painter = ui.painter_at(rect);
+        let white = |a: f32| Color32::from_white_alpha((a * 255.0) as u8);
+        let pill = |text: &str, font: egui::FontId, y: f32, a: f32| {
+            let g = painter.layout_no_wrap(text.to_string(), font, white(0.85 * a));
+            let r = Rect::from_center_size(pos2(rect.center().x, y), g.size() + vec2(28.0, 14.0));
+            painter.rect_filled(r, r.height() / 2.0, Color32::from_black_alpha((140.0 * a) as u8));
+            painter.galley(r.min + vec2(14.0, 7.0), g, Color32::WHITE);
+        };
+        let mut animating = false;
+        let a = shown(st.opened, 4.0);
+        if a > 0.0 {
+            pill("Esc leave  ·  F full screen  ·  ↑ ↓ style  ·  C auto-cycle  ·  Space play / pause", theme::medium(14.0), rect.top() + 36.0, a);
+            animating = true;
+        }
+        if let Some((text, at)) = &st.note {
+            let a = shown(*at, 2.5);
+            if a > 0.0 {
+                pill(text, theme::medium(15.0), rect.top() + 78.0, a);
+                animating = true;
+            }
+        }
+        let a = shown(st.styled, 1.5);
+        if a > 0.0 && now - st.opened > 0.5 {
+            let g = painter.layout_no_wrap(self.viz.mode.label().to_string(), theme::bold(28.0), white(0.9 * a));
+            painter.galley(pos2(rect.right() - 40.0 - g.size().x, rect.top() + 32.0), g, Color32::WHITE);
+            animating = true;
+        }
+        // The song's card slides up from the bottom left, then away.
+        if let (Some((_, at)), Some((_, x))) = (&st.card, &song) {
+            let a = shown(*at, 6.0);
+            if a > 0.0 {
+                animating = true;
+                let ease = 1.0 - (1.0 - a).powi(3);
+                let card = Rect::from_min_size(pos2(rect.left() + 40.0, rect.bottom() - 40.0 - 112.0 + (1.0 - ease) * 180.0), vec2(520.0f32.min(rect.width() - 80.0), 112.0));
+                painter.rect_filled(card, 16.0, Color32::from_black_alpha(150));
+                let cover = Rect::from_min_size(card.min + vec2(14.0, 14.0), vec2(84.0, 84.0));
+                match (album, &lib) {
+                    (Some(al), Some(l)) => self.paint_cover(ui, l, al, cover, 256),
+                    _ => theme::disc(ui.painter(), cover.center(), 34.0, None, None, true),
+                }
+                let tx = cover.right() + 18.0;
+                let w = card.right() - tx - 16.0;
+                let artist = if x.artist.is_empty() { x.album_artist.clone() } else { x.artist.clone() };
+                let sub = if x.album.is_empty() { artist } else { format!("{artist} — {}", x.album) };
+                let t = theme::one_line(ui, &x.title, theme::bold(24.0), Color32::WHITE, w);
+                let s2 = theme::one_line(ui, &sub, theme::medium(16.0), Color32::from_white_alpha(200), w);
+                painter.galley(pos2(tx, card.top() + 26.0), t, Color32::WHITE);
+                painter.galley(pos2(tx, card.top() + 62.0), s2, Color32::WHITE);
+            }
+        }
+        if animating {
+            ui.ctx().request_repaint();
+        }
+        // The pointer hides when still.
+        if ui.input(|i| i.pointer.time_since_last_movement()) > 2.0 {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+        }
+    }
+
     // ------------------------------------------------------------ now playing
 
     /// The bar at the bottom of every page.
@@ -1899,8 +2136,10 @@ impl LibraryUi {
                 }
             });
         });
-        // Right: format, volume, queue.
-        let right = Rect::from_min_max(pos2(full.right() - 300.0, full.top()), full.max);
+        // Right: format, volume, queue (and the visualizer strip if there's room).
+        let mini_viz = full.width() >= 1040.0;
+        let right_w = if mini_viz { 380.0 } else { 300.0 };
+        let right = Rect::from_min_max(pos2(full.right() - right_w, full.top()), full.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
             let q = theme::icon_button(ui, Icon::Queue, 34.0, "Queue");
             if self.queue_open {
@@ -1928,9 +2167,17 @@ impl LibraryUi {
                 theme::badge(ui, &text, if f.lossless { theme::SAGE } else { p.dim })
                     .on_hover_text(if f.lossless { "Lossless: exactly what's on the CD" } else { "Lossy (compressed) file" });
             }
+            if mini_viz {
+                ui.add_space(12.0);
+                if self.viz.mini(ui, &self.player, vec2(64.0, 26.0)).clicked() && song.is_some() {
+                    self.now_tab = NowTab::Visualizer;
+                    self.open_now();
+                    self.show_library = true;
+                }
+            }
         });
         // Centre: transport and seek bar.
-        let mid_w = (full.width() - 320.0 - 300.0).clamp(240.0, 640.0);
+        let mid_w = (full.width() - 320.0 - right_w).clamp(240.0, 640.0);
         let mid = Rect::from_center_size(full.center(), vec2(mid_w, full.height()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(mid).layout(egui::Layout::top_down(egui::Align::Center)), |ui| {
             ui.add_space(2.0);
@@ -1974,7 +2221,7 @@ impl LibraryUi {
                 }
                 self.mode_marks(ui, &sh, &rp, 2.0);
             });
-            ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 // Paused or not started yet (a queue restored at start), the player
                 // knows no length: use the library's.
                 let dur = s.duration.or_else(|| song.as_ref().map(|(_, x)| x.seconds).filter(|&d| d > 0.0)).unwrap_or(0.0);
@@ -1983,7 +2230,10 @@ impl LibraryUi {
                 ui.label(label(pos));
                 let w = ui.available_width() - 48.0;
                 let frac = if dur > 0.0 { (s.position / dur) as f32 } else { 0.0 };
-                if let Some(f) = theme::seek_bar(ui, w, frac, &mut self.seek_preview) && dur > 0.0 {
+                let wave = song.as_ref().and_then(|(_, x)| self.waves.get(ui.ctx(), &x.path));
+                if let Some(f) = crate::visualizer::wave_seek_bar(ui, w, 18.0, frac, &mut self.seek_preview, wave.as_deref().map(|v| v.as_slice()))
+                    && dur > 0.0
+                {
                     self.player.seek(f as f64 * dur);
                 }
                 ui.label(label(dur));
@@ -2088,7 +2338,7 @@ impl LibraryUi {
             });
             ui.add_space(10.0);
             // Seek bar, full width of the cover.
-            ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
                 // Paused or not started yet (a queue restored at start), the player
                 // knows no length: use the library's.
@@ -2097,7 +2347,11 @@ impl LibraryUi {
                 let label = |t: f64| egui::RichText::new(mmss(t)).font(egui::FontId::monospace(12.5)).color(p.dim);
                 ui.label(label(pos));
                 let frac = if dur > 0.0 { (s.position / dur) as f32 } else { 0.0 };
-                if let Some(f) = theme::seek_bar(ui, (w - 96.0).max(80.0), frac, &mut self.seek_preview) && dur > 0.0 {
+                let wave = self.waves.get(ui.ctx(), &x.path);
+                let wave = wave.as_deref().map(|v| v.as_slice());
+                if let Some(f) = crate::visualizer::wave_seek_bar(ui, (w - 96.0).max(80.0), 36.0, frac, &mut self.seek_preview, wave)
+                    && dur > 0.0
+                {
                     self.player.seek(f as f64 * dur);
                 }
                 ui.label(label(dur));
@@ -2152,7 +2406,7 @@ impl LibraryUi {
         // ---- right: Queue / Details
         ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
             ui.horizontal(|ui| {
-                for (tab, label) in [(NowTab::Queue, "Queue"), (NowTab::Details, "Details")] {
+                for (tab, label) in [(NowTab::Queue, "Queue"), (NowTab::Details, "Details"), (NowTab::Visualizer, "Visualizer")] {
                     let on = self.now_tab == tab;
                     let text = egui::RichText::new(label).font(if on { theme::bold(18.0) } else { theme::medium(18.0) }).color(if on { p.text } else { p.faint });
                     let r = ui.add(egui::Label::new(text).sense(Sense::click()));
@@ -2168,11 +2422,46 @@ impl LibraryUi {
                     }
                     ui.add_space(16.0);
                 }
+                if self.now_tab == NowTab::Visualizer {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if text_link(ui, "Full screen", true).on_hover_text("The whole monitor (F11). Esc leaves").clicked() {
+                            self.open_stage(true);
+                        }
+                        ui.add_space(10.0);
+                        if text_link(ui, "Fill window", true).on_hover_text("Over the sidebar and player bar. Esc leaves").clicked() {
+                            self.open_stage(false);
+                        }
+                    });
+                }
             });
+            if self.now_tab == NowTab::Visualizer {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    for mode in crate::visualizer::Mode::available() {
+                        if text_link(ui, mode.label(), self.viz.mode == mode).clicked() {
+                            self.viz.mode = mode;
+                        }
+                        ui.add_space(10.0);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::toggle(ui, &mut self.viz_cycle, "Auto-cycle").on_hover_text("A new style for every song");
+                    });
+                });
+            }
             ui.add_space(12.0);
             match self.now_tab {
                 NowTab::Queue => self.now_queue(ui, lib),
                 NowTab::Details => self.now_details(ui, &x, si),
+                NowTab::Visualizer => {
+                    let r = ui.available_rect_before_wrap();
+                    let r = Rect::from_min_max(r.min, pos2(r.right(), r.bottom().min(r.top() + r.width() * 0.75))).shrink2(vec2(0.0, 4.0));
+                    let resp = ui.allocate_rect(r, Sense::click());
+                    let accent = album.and_then(|a| self.covers.get(lib, a, 256)).map(|c| c.accent);
+                    self.viz.big(ui, &self.player, r, accent, true);
+                    if resp.on_hover_text("Double-click: full screen").double_clicked() {
+                        self.open_stage(true);
+                    }
+                }
             }
         });
         self.run_actions();
@@ -2547,6 +2836,17 @@ enum RowClick {
 /// One song in a list: number (or the playing bars), title, artist,
 /// album, length. Click plays; right-click for more.
 #[allow(clippy::too_many_arguments)]
+/// A word to click (a style, Full screen): the link colour when `on`.
+fn text_link(ui: &mut egui::Ui, label: &str, on: bool) -> egui::Response {
+    let p = theme::pal(ui);
+    let text = egui::RichText::new(label).font(theme::medium(13.5)).color(if on { theme::link(ui) } else { p.faint });
+    let r = ui.add(egui::Label::new(text).sense(Sense::click()));
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    r
+}
+
 fn song_row(ui: &mut egui::Ui, s: &Song, number: usize, show_artist: bool, is_now: bool, playing: bool, time: f64, album: Option<&str>, menu: &RowMenu) -> Option<RowClick> {
     let p = theme::pal(ui);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());

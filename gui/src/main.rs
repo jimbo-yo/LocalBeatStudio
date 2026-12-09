@@ -35,6 +35,8 @@ mod server_push;
 mod server_status;
 mod settings_tab;
 mod theme;
+mod visualizer;
+mod viz_gpu;
 mod welcome_ui;
 
 #[derive(PartialEq, Clone, Copy)]
@@ -72,6 +74,7 @@ fn main() -> eframe::Result {
     };
     eframe::run_native("LocalBeat Studio", options, Box::new(|cc| {
         theme::apply(&cc.egui_ctx);
+        viz_gpu::init(cc.wgpu_render_state.as_ref(), visualizer::BANDS);
         Ok(Box::new(App::new(cc.egui_ctx.clone(), media_keys::window_handle(cc))))
     }))
 }
@@ -1220,6 +1223,11 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
+        // The visualizer over everything (Now Playing's Fill window / Full screen).
+        if self.library.stage_open() {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(egui::Color32::BLACK)).show(ui, |ui| self.library.stage_ui(ui));
+            return;
+        }
         // The full-size Now Playing view has its own controls: no bar then.
         let full_player = self.tab == Tab::Library && self.library.is_now_open();
         if !full_player {

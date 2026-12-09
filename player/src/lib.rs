@@ -19,6 +19,7 @@ mod engine;
 mod output;
 mod render;
 mod resample;
+pub mod visual;
 
 pub use decode::Format;
 use engine::{Cmd, Common, Engine};
@@ -154,6 +155,14 @@ impl Player {
     /// 0..1, applied as is (the UI picks the curve).
     pub fn set_volume(&self, v: f32) {
         self.shared.volume.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    /// The newest `out.len()` frames sent to the sound card (mono, before
+    /// the volume), for a visualiser. Returns the frames played so far
+    /// (unchanged since the last call = nothing new, e.g. paused) and the
+    /// output rate.
+    pub fn scope(&self, out: &mut [f32]) -> (u64, u32) {
+        self.shared.scope.read_mono(out)
     }
 
     pub fn volume(&self) -> f32 {
