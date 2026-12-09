@@ -3,7 +3,7 @@
 //! Play/Shuffle, Occasions, Energy/Familiarity filters, and default Christmas
 //! exclusion).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use eframe::egui::{self, Rect, RichText, Sense, Vec2, pos2, vec2};
@@ -20,16 +20,19 @@ pub struct GroupView {
     pub kind: GroupKind,
     /// `Group::key`.
     pub key: String,
-    /// On a genre page: the chosen subgenre.
+    /// On a genre page: the chosen subgenre (single-select: it changes the base songs).
     pub sub: Option<String>,
+    // The chip rows below are multi-select, as on the phone: a song matches a
+    // row if it matches any chip on in it, and must match every row with a
+    // chip on (80s or 90s, and Rock or Pop, and Low or Medium energy).
     /// Decades on genre/mood/occasion/Christmas pages, moods on decade pages.
-    pub cross: Option<String>,
+    pub cross: BTreeSet<String>,
     /// Genres on mood, occasion, decade and Christmas pages.
-    pub secondary: Option<String>,
-    /// Optional v2 Energy filter ("low" / "medium" / "high").
-    pub energy: Option<String>,
-    /// Optional v2 Familiarity filter ("hit" / "album cut" / "deep cut").
-    pub familiarity: Option<String>,
+    pub secondary: BTreeSet<String>,
+    /// v2 Energy filter ("low" / "medium" / "high").
+    pub energy: BTreeSet<String>,
+    /// v2 Familiarity filter ("hit" / "album cut" / "deep cut").
+    pub familiarity: BTreeSet<String>,
     /// Show matching songs directly (true) or matching albums grid (false).
     pub show_songs: bool,
 }
@@ -50,12 +53,26 @@ impl GroupView {
             kind,
             key: key.into(),
             sub: None,
-            cross: None,
-            secondary: None,
-            energy: None,
-            familiarity: None,
+            cross: BTreeSet::new(),
+            secondary: BTreeSet::new(),
+            energy: BTreeSet::new(),
+            familiarity: BTreeSet::new(),
             show_songs,
         }
+    }
+
+    /// Whether any chip row or the subgenre narrows the page.
+    fn is_filtered(&self) -> bool {
+        self.sub.is_some() || !self.cross.is_empty() || !self.secondary.is_empty() || !self.energy.is_empty() || !self.familiarity.is_empty()
+    }
+
+    /// "Clear filters": every chip row and the subgenre off.
+    fn clear_filters(&mut self) {
+        self.sub = None;
+        self.cross.clear();
+        self.secondary.clear();
+        self.energy.clear();
+        self.familiarity.clear();
     }
 }
 
@@ -373,14 +390,13 @@ impl LibraryUi {
         };
 
         // Filter matching songs directly so Play/Shuffle ONLY queue matching songs.
-        let shown_songs: Vec<usize> = in_sub_songs
-            .iter()
-            .copied()
-            .filter(|&si| view.cross.as_deref().is_none_or(|k| matches_song(si, cross_kind, k)))
-            .filter(|&si| view.secondary.as_deref().is_none_or(|k| matches_song(si, secondary_kind, k)))
-            .filter(|&si| view.energy.as_deref().is_none_or(|k| matches_song(si, Filter::Energy, k)))
-            .filter(|&si| view.familiarity.as_deref().is_none_or(|k| matches_song(si, Filter::Familiarity, k)))
-            .collect();
+        let rows = [
+            (cross_kind, &view.cross),
+            (secondary_kind, &view.secondary),
+            (Filter::Energy, &view.energy),
+            (Filter::Familiarity, &view.familiarity),
+        ];
+        let shown_songs = filter_songs(in_sub_songs, &rows, matches_song);
 
         // Derive distinct albums owning the filtered songs (keeping album sort order).
         let song_set: HashSet<usize> = shown_songs.iter().copied().collect();
@@ -418,7 +434,7 @@ impl LibraryUi {
                 let all_n = if view.show_songs { base_group.songs.len() } else { base_group.albums.len() };
                 if chip(ui, &format!("All ({all_n})"), Tint::Plain, view.sub.is_none()).clicked() {
                     view.sub = None;
-                    view.cross = None;
+                    view.cross.clear();
                     changed = true;
                 }
                 for s in subgenres {
@@ -426,7 +442,7 @@ impl LibraryUi {
                     let n = if view.show_songs { s.songs.len() } else { s.albums.len() };
                     if chip(ui, &format!("{} ({n})", s.name), Tint::Plain, on).clicked() {
                         view.sub = if on { None } else { Some(s.key.clone()) };
-                        view.cross = None;
+                        view.cross.clear();
                         changed = true;
                     }
                 }
@@ -442,10 +458,10 @@ impl LibraryUi {
             }
             ui.horizontal_wrapped(|ui| {
                 for (key, label, n) in options {
-                    let on = selected.as_deref() == Some(key.as_str());
+                    let on = selected.contains(&key);
                     let tint = if kind == Filter::Mood { Tint::Mood } else { Tint::Plain };
                     if chip(ui, &format!("{label} ({n})"), tint, on).clicked() {
-                        *selected = if on { None } else { Some(key) };
+                        toggle(selected, key);
                         changed = true;
                     }
                 }
@@ -462,9 +478,9 @@ impl LibraryUi {
             ui.horizontal_wrapped(|ui| {
                 if has_energy {
                     for (key, label, n) in energy_opts {
-                        let on = view.energy.as_deref() == Some(key.as_str());
+                        let on = view.energy.contains(&key);
                         if chip(ui, &format!("{label} energy ({n})"), Tint::Plain, on).clicked() {
-                            view.energy = if on { None } else { Some(key) };
+                            toggle(&mut view.energy, key);
                             changed = true;
                         }
                     }
@@ -474,15 +490,20 @@ impl LibraryUi {
                         ui.add_space(6.0);
                     }
                     for (key, label, n) in fam_opts {
-                        let on = view.familiarity.as_deref() == Some(key.as_str());
+                        let on = view.familiarity.contains(&key);
                         if chip(ui, &format!("{label} ({n})"), Tint::Occasion, on).clicked() {
-                            view.familiarity = if on { None } else { Some(key) };
+                            toggle(&mut view.familiarity, key);
                             changed = true;
                         }
                     }
                 }
             });
             ui.add_space(4.0);
+        }
+
+        if view.is_filtered() && theme::button(ui, None, "Clear filters", Kind::Secondary).clicked() {
+            view.clear_filters();
+            changed = true;
         }
 
         if changed {
@@ -601,6 +622,28 @@ enum Filter {
     Familiarity,
 }
 
+/// Turns a chip on, or off if it was on.
+fn toggle(set: &mut BTreeSet<String>, key: String) {
+    if !set.remove(&key) {
+        set.insert(key);
+    }
+}
+
+/// The songs that pass every chip row: within a row any chip that is on
+/// matches (OR), across rows every row with a chip on must match (AND), and
+/// a row with nothing on doesn't filter. Keeps `songs`' order.
+fn filter_songs(
+    songs: &[usize],
+    rows: &[(Filter, &BTreeSet<String>)],
+    matches: impl Fn(usize, Filter, &str) -> bool,
+) -> Vec<usize> {
+    songs
+        .iter()
+        .copied()
+        .filter(|&si| rows.iter().all(|(kind, on)| on.is_empty() || on.iter().any(|k| matches(si, *kind, k))))
+        .collect()
+}
+
 /// (key, label, song count) for a chip row over `songs`.
 fn song_filter_options(lib: &Library, b: &Browse, songs: &[usize], kind: Filter) -> Vec<(String, String, usize)> {
     let mut counts: HashMap<String, (String, usize)> = HashMap::new();
@@ -691,4 +734,76 @@ fn chip(ui: &mut egui::Ui, text: &str, tint: Tint, on: bool) -> egui::Response {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(keys: &[&str]) -> BTreeSet<String> {
+        keys.iter().map(|k| k.to_string()).collect()
+    }
+
+    /// Songs 0-5 as (decade, energy).
+    const SONGS: [(&str, &str); 6] = [
+        ("1980", "low"),
+        ("1990", "medium"),
+        ("1990", "high"),
+        ("2000", "low"),
+        ("1980", "medium"),
+        ("1970", "high"),
+    ];
+
+    fn matches(si: usize, kind: Filter, key: &str) -> bool {
+        match kind {
+            Filter::Decade => SONGS[si].0 == key,
+            Filter::Energy => SONGS[si].1 == key,
+            _ => true,
+        }
+    }
+
+    fn run(decades: &[&str], energies: &[&str]) -> Vec<usize> {
+        let (d, e) = (set(decades), set(energies));
+        filter_songs(&[0, 1, 2, 3, 4, 5], &[(Filter::Decade, &d), (Filter::Energy, &e)], matches)
+    }
+
+    #[test]
+    fn empty_rows_do_not_filter() {
+        assert_eq!(run(&[], &[]), vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn chips_in_one_row_are_or() {
+        assert_eq!(run(&["1980", "1990"], &[]), vec![0, 1, 2, 4]);
+        assert_eq!(run(&[], &["low", "medium"]), vec![0, 1, 3, 4]);
+    }
+
+    #[test]
+    fn rows_are_and() {
+        // 80s or 90s, and low or medium energy.
+        assert_eq!(run(&["1980", "1990"], &["low", "medium"]), vec![0, 1, 4]);
+        assert_eq!(run(&["1970"], &["low"]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn toggle_turns_chips_on_and_off() {
+        let mut s = BTreeSet::new();
+        toggle(&mut s, "1980".into());
+        toggle(&mut s, "1990".into());
+        assert_eq!(s, set(&["1980", "1990"]));
+        toggle(&mut s, "1980".into());
+        assert_eq!(s, set(&["1990"]));
+    }
+
+    #[test]
+    fn clear_filters_turns_everything_off() {
+        let mut v = GroupView::new(GroupKind::Genre, "rock");
+        v.sub = Some("punk".into());
+        v.cross = set(&["1980"]);
+        v.energy = set(&["low", "high"]);
+        assert!(v.is_filtered());
+        v.clear_filters();
+        assert!(!v.is_filtered());
+        assert_eq!(v, GroupView::new(GroupKind::Genre, "rock"));
+    }
 }
