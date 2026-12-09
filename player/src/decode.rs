@@ -47,6 +47,12 @@ impl Source {
         if ext == "m4p" {
             bail!("protected by iTunes DRM: can't be played");
         }
+        // An MP4 file (AAC / ALAC) can't be read while it's still arriving:
+        // its index is usually at the end, and Symphonia needs the file's
+        // length to find it. Wait for the download; the others stream.
+        if matches!(ext.as_str(), "m4a" | "mp4" | "m4b") {
+            wait_until_complete(path, GROW_WAIT)?;
+        }
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let mss = MediaSourceStream::new(Box::new(Growing::new(file, path)), Default::default());
         let mut hint = Hint::new();
@@ -155,6 +161,27 @@ impl Source {
 
 /// How long to wait for more of a song that's still downloading.
 const GROW_WAIT: Duration = Duration::from_secs(60);
+
+/// Waits while `<path>.downloading` exists (the server song cache is still
+/// writing it), as long as the file keeps growing: gives up after `stall`
+/// without a new byte.
+fn wait_until_complete(path: &Path, stall: Duration) -> Result<()> {
+    let mut marker = path.as_os_str().to_owned();
+    marker.push(".downloading");
+    let marker = PathBuf::from(marker);
+    let size = || std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let (mut last, mut since) = (size(), Instant::now());
+    while marker.exists() {
+        let now = size();
+        if now != last {
+            (last, since) = (now, Instant::now());
+        } else if since.elapsed() > stall {
+            bail!("the song stopped arriving");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
+}
 
 /// A file that may still be arriving: while `<file>.downloading` exists
 /// (LocalBeat Studio's server song cache), reaching the end means "wait for
@@ -302,6 +329,55 @@ pub(crate) mod tests {
         writer.join().unwrap();
         assert_eq!(out.len(), 32000, "every frame, none cut off at the first end of file");
         assert!((out[2 * 999] * 32768.0 - 999.0).abs() < 0.01);
+    }
+
+    /// Appends the rest of `bytes` to `path` in pieces, then removes the
+    /// `.downloading` marker: a server song arriving.
+    fn arrive(path: &Path, marker: &Path, bytes: Vec<u8>, from: usize) -> std::thread::JoinHandle<()> {
+        let (p, m) = (path.to_path_buf(), marker.to_path_buf());
+        std::fs::write(&m, b"").unwrap();
+        std::fs::write(&p, &bytes[..from]).unwrap();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut f = std::fs::File::options().append(true).open(&p).unwrap();
+            for chunk in bytes[from..].chunks(1000) {
+                std::thread::sleep(Duration::from_millis(30));
+                f.write_all(chunk).unwrap();
+                f.flush().unwrap();
+            }
+            std::fs::remove_file(&m).unwrap();
+        })
+    }
+
+    #[test]
+    fn an_m4a_still_arriving_waits_then_plays() {
+        // The MP4 index (moov) is at the end, as in most iTunes files: it can't
+        // be read until the whole file is there.
+        let bytes = include_bytes!("../testdata/song.m4a").to_vec();
+        let p = tmp("arriving.m4a");
+        let marker = tmp("arriving.m4a.downloading");
+        let writer = arrive(&p, &marker, bytes, 1500);
+        let mut s = Source::open(&p).expect("waits for the download, then opens");
+        assert!(!marker.exists(), "opened only once complete");
+        assert_eq!(s.info.codec, "AAC");
+        let mut out = Vec::new();
+        while s.next(&mut out).unwrap() {}
+        writer.join().unwrap();
+        let secs = out.len() as f64 / 2.0 / s.info.sample_rate as f64;
+        assert!((secs - 1.0).abs() < 0.1, "the whole second: {secs}");
+    }
+
+    #[test]
+    fn a_download_that_stops_is_given_up() {
+        let p = tmp("stalled.m4a");
+        let marker = tmp("stalled.m4a.downloading");
+        std::fs::write(&marker, b"").unwrap();
+        std::fs::write(&p, b"partial").unwrap();
+        let err = wait_until_complete(&p, Duration::from_millis(150)).unwrap_err();
+        assert!(err.to_string().contains("stopped arriving"), "{err}");
+        // Complete (no marker): no wait at all.
+        std::fs::remove_file(&marker).unwrap();
+        wait_until_complete(&p, Duration::from_millis(150)).unwrap();
     }
 
     #[test]
