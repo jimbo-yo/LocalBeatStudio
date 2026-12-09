@@ -134,7 +134,7 @@ impl ServerTab {
             for e in &pending {
                 theme::card(ui).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new(&e.album).color(p.text));
+                    ui.label(RichText::new(outbox::display_name(&e.album)).color(p.text));
                     let mut sub = format!("queued {}", e.added);
                     if let State::Failed { at, .. } = &e.state {
                         sub.push_str(&format!(" · last try {at}"));
@@ -165,7 +165,7 @@ impl ServerTab {
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                         theme::paint_icon(ui.painter(), r, theme::Icon::Check, theme::OK);
-                        ui.label(RichText::new(*album).color(p.dim));
+                        ui.label(RichText::new(outbox::display_name(album)).color(p.dim));
                         ui.label(RichText::new(*at).small().color(p.faint));
                     });
                 }

@@ -165,7 +165,7 @@ pub fn similarity(a: &str, b: &str) -> f64 {
 
 // ---------------------------------------------------------------- MusicBrainz
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CandTrack {
     pub disc: usize,
     pub position: usize,
@@ -176,9 +176,10 @@ pub struct CandTrack {
     pub seconds: Option<f64>,
     pub recording_id: String,
     pub track_id: String,
+    pub isrcs: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Candidate {
     pub release_id: String,
     pub release_group_id: String,
@@ -191,6 +192,11 @@ pub struct Candidate {
     pub status: String,
     pub discs: usize,
     pub tracks: Vec<CandTrack>,
+    /// Release group types: "Album", "Compilation", "Live"…
+    pub release_types: Vec<String>,
+    pub barcode: String,
+    pub labels: Vec<String>,
+    pub catalog_numbers: Vec<String>,
 }
 
 impl Candidate {
@@ -353,6 +359,7 @@ pub fn parse_candidate(r: &Value) -> Option<Candidate> {
                 seconds: t["length"].as_u64().or(t["recording"]["length"].as_u64()).map(|ms| ms as f64 / 1000.0),
                 recording_id: s(&t["recording"]["id"]),
                 track_id: s(&t["id"]),
+                isrcs: strings(&t["recording"]["isrcs"]),
             });
         }
     }
@@ -368,11 +375,34 @@ pub fn parse_candidate(r: &Value) -> Option<Candidate> {
         status: s(&r["status"]),
         discs: media.len().max(1),
         tracks,
+        release_types: {
+            let g = &r["release-group"];
+            let mut v: Vec<String> = g["primary-type"].as_str().map(|t| vec![t.to_string()]).unwrap_or_default();
+            v.extend(strings(&g["secondary-types"]));
+            v
+        },
+        barcode: s(&r["barcode"]),
+        labels: dedup(r["label-info"].as_array().into_iter().flatten().filter_map(|l| l["label"]["name"].as_str().map(str::to_string))),
+        catalog_numbers: dedup(r["label-info"].as_array().into_iter().flatten().filter_map(|l| l["catalog-number"].as_str().map(str::to_string))),
     })
 }
 
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect()
+}
+
+fn dedup(it: impl Iterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for x in it {
+        if !x.is_empty() && !out.contains(&x) {
+            out.push(x);
+        }
+    }
+    out
+}
+
 pub fn fetch_candidate(release_id: &str) -> Result<Option<Candidate>> {
-    Ok(http::musicbrainz(&format!("release/{release_id}?inc=recordings+artist-credits+release-groups"))?
+    Ok(http::musicbrainz(&format!("release/{release_id}?inc=recordings+artist-credits+release-groups+labels+isrcs"))?
         .and_then(|v| parse_candidate(&v)))
 }
 
@@ -878,9 +908,10 @@ mod tests {
                     artist_ids: vec![],
                     seconds: Some(*s),
                     recording_id: format!("rec{i}"),
-                    track_id: String::new(),
+                    ..Default::default()
                 })
                 .collect(),
+            ..Default::default()
         }
     }
 

@@ -5,7 +5,10 @@
 //! changed under a lock so a rip and the pusher can both use it.
 //!
 //! Albums are named by their folder relative to the FLAC library
-//! (`Bob Dylan/Blood on the Tracks`), with `/` on every OS.
+//! (`Bob Dylan/Blood on the Tracks`), with `/` on every OS. Albums in the
+//! Miscellaneous library (imported MP3/AAC albums) carry the prefix
+//! `Miscellaneous:` (a FLAC album's name can't hold a `:`: file names
+//! use `：`) and go to the server's `Miscellaneous` folder.
 
 use std::path::{Path, PathBuf};
 
@@ -59,21 +62,57 @@ fn now() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-/// The album's name in the outbox: its folder relative to the FLAC library.
+/// Marks an album of the Miscellaneous library in the outbox.
+pub const MISC_PREFIX: &str = "Miscellaneous:";
+
+/// The album's name in the outbox: its folder relative to the FLAC library,
+/// or `Miscellaneous:` + its folder relative to the Miscellaneous library.
 pub fn album_name(s: &Settings, album_dir: &Path) -> Result<String> {
-    let rel = album_dir
-        .strip_prefix(&s.flac_dir)
-        .with_context(|| format!("{} isn't in the FLAC library ({})", album_dir.display(), s.flac_dir.display()))?;
+    // The more specific library first, should one hold the other.
+    let mut roots = [(&s.flac_dir, ""), (&s.misc_dir, MISC_PREFIX)];
+    if s.misc_dir.starts_with(&s.flac_dir) {
+        roots.reverse();
+    }
+    let (rel, prefix) = roots
+        .iter()
+        .find_map(|(root, prefix)| album_dir.strip_prefix(root).ok().map(|r| (r, *prefix)))
+        .with_context(|| format!("{} isn't in the FLAC library ({}) or Miscellaneous", album_dir.display(), s.flac_dir.display()))?;
     let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     if parts.is_empty() || parts.iter().any(|p| p == ".." || p == ".") {
         bail!("not an album folder: {}", album_dir.display());
     }
-    Ok(parts.join("/"))
+    Ok(format!("{prefix}{}", parts.join("/")))
+}
+
+/// Whether `album` is in the Miscellaneous library, and its folder relative to it.
+pub fn split_name(album: &str) -> (bool, &str) {
+    match album.strip_prefix(MISC_PREFIX) {
+        Some(rel) => (true, rel),
+        None => (false, album),
+    }
 }
 
 /// The album's folder on this computer.
 pub fn album_dir(s: &Settings, album: &str) -> PathBuf {
-    album.split('/').fold(s.flac_dir.clone(), |p, c| p.join(c))
+    let (misc, rel) = split_name(album);
+    let root = if misc { &s.misc_dir } else { &s.flac_dir };
+    rel.split('/').fold(root.clone(), |p, c| p.join(c))
+}
+
+/// The album's folder on the server, relative to its music folder.
+pub fn remote_dir(album: &str) -> String {
+    match split_name(album) {
+        (true, rel) => format!("Miscellaneous/{rel}"),
+        (false, rel) => format!("FLAC/{rel}"),
+    }
+}
+
+/// The album as people read it: `Artist/Album`, `(Miscellaneous)` after it if so.
+pub fn display_name(album: &str) -> String {
+    match split_name(album) {
+        (true, rel) => format!("{rel} (Miscellaneous)"),
+        (false, rel) => rel.to_string(),
+    }
 }
 
 /// Lock name held while a disc is ripped into `album`, so it isn't pushed half done.
@@ -170,7 +209,22 @@ mod tests {
         s.config_dir = dir.join("config");
         s.cache_dir = dir.join("cache");
         s.flac_dir = dir.join("FLAC");
+        s.misc_dir = dir.join("Miscellaneous");
         s
+    }
+
+    #[test]
+    fn miscellaneous_albums_have_their_own_names() {
+        let s = settings("misc");
+        let dir = s.misc_dir.join("Bob Dylan").join("Blood on the Tracks");
+        let name = album_name(&s, &dir).unwrap();
+        assert_eq!(name, "Miscellaneous:Bob Dylan/Blood on the Tracks");
+        assert_ne!(name, album_name(&s, &s.flac_dir.join("Bob Dylan").join("Blood on the Tracks")).unwrap());
+        assert_eq!(album_dir(&s, &name), dir);
+        assert_eq!(remote_dir(&name), "Miscellaneous/Bob Dylan/Blood on the Tracks");
+        assert_eq!(remote_dir("Bob Dylan/Blood on the Tracks"), "FLAC/Bob Dylan/Blood on the Tracks");
+        assert_eq!(display_name(&name), "Bob Dylan/Blood on the Tracks (Miscellaneous)");
+        assert!(album_name(&s, &s.misc_dir).is_err());
     }
 
     #[test]

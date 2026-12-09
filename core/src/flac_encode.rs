@@ -42,9 +42,49 @@ pub fn write_flac(
     cover: Option<&Picture>,
     compression: u32,
 ) -> Result<()> {
+    let format = PcmFormat { channels: 2, bits: 16, rate: 44_100, frames: Some(frames.len() as u64) };
+    write_flac_pcm(path, format, tags, cover, compression, |push| {
+        let mut buf: Vec<i32> = Vec::with_capacity(2 * 4096);
+        for chunk in frames.chunks(4096) {
+            buf.clear();
+            for &f in chunk {
+                buf.push(f as u16 as i16 as i32);
+                buf.push((f >> 16) as u16 as i16 as i32);
+            }
+            push(&buf)?;
+        }
+        Ok(())
+    })
+}
+
+/// The audio given to [`write_flac_pcm`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PcmFormat {
+    pub channels: u32,
+    /// Bits per sample: the samples fed are integers of this size.
+    pub bits: u32,
+    pub rate: u32,
+    /// Length in frames, if known (written in the header).
+    pub frames: Option<u64>,
+}
+
+/// Encodes audio of any format FLAC takes (1-8 channels, 4-32 bits): `feed`
+/// is called once and hands interleaved samples to the function it's given,
+/// as many times as it likes. Overwrites `path`, like [`write_flac`].
+pub fn write_flac_pcm(
+    path: &Path,
+    format: PcmFormat,
+    tags: &[(String, String)],
+    cover: Option<&Picture>,
+    compression: u32,
+    feed: impl FnOnce(&mut dyn FnMut(&[i32]) -> Result<()>) -> Result<()>,
+) -> Result<()> {
+    if !(1..=8).contains(&format.channels) || !(4..=32).contains(&format.bits) || format.rate == 0 {
+        bail!("FLAC can't hold {} channel(s) of {}-bit audio at {} Hz", format.channels, format.bits, format.rate);
+    }
     let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut sink = Sink { out: BufWriter::new(file), error: None };
-    let result = encode(&mut sink, frames, tags, cover, compression);
+    let result = encode(&mut sink, format, tags, cover, compression, feed);
     // Flushed and synced, so a rename that follows can't survive a crash
     // while the audio doesn't (an empty file under the real name).
     let flushed = sink.out.flush().and_then(|()| sink.out.get_ref().sync_all());
@@ -102,10 +142,11 @@ fn check(ok: ffi::FLAC__bool, what: &str) -> Result<()> {
 
 fn encode(
     sink: &mut Sink,
-    frames: &[u32],
+    format: PcmFormat,
     tags: &[(String, String)],
     cover: Option<&Picture>,
     compression: u32,
+    feed: impl FnOnce(&mut dyn FnMut(&[i32]) -> Result<()>) -> Result<()>,
 ) -> Result<()> {
     unsafe {
         let mut o = Owned { encoder: ffi::FLAC__stream_encoder_new(), blocks: Vec::new() };
@@ -157,12 +198,14 @@ fn encode(
         o.blocks.push(pad);
         (*pad).length = PADDING_BYTES;
 
-        check(ffi::FLAC__stream_encoder_set_channels(e, 2), "set channels")?;
-        check(ffi::FLAC__stream_encoder_set_bits_per_sample(e, 16), "set bits")?;
-        check(ffi::FLAC__stream_encoder_set_sample_rate(e, 44_100), "set rate")?;
+        check(ffi::FLAC__stream_encoder_set_channels(e, format.channels), "set channels")?;
+        check(ffi::FLAC__stream_encoder_set_bits_per_sample(e, format.bits), "set bits")?;
+        check(ffi::FLAC__stream_encoder_set_sample_rate(e, format.rate), "set rate")?;
         check(ffi::FLAC__stream_encoder_set_compression_level(e, compression), "set compression")?;
         check(ffi::FLAC__stream_encoder_set_verify(e, 1), "set verify")?;
-        check(ffi::FLAC__stream_encoder_set_total_samples_estimate(e, frames.len() as u64), "set length")?;
+        if let Some(n) = format.frames {
+            check(ffi::FLAC__stream_encoder_set_total_samples_estimate(e, n), "set length")?;
+        }
         check(ffi::FLAC__stream_encoder_set_metadata(e, o.blocks.as_mut_ptr(), o.blocks.len() as u32), "set metadata")?;
 
         let status = ffi::FLAC__stream_encoder_init_stream(
@@ -177,16 +220,34 @@ fn encode(
             bail!("libFLAC: encoder init failed (status {status})");
         }
 
-        let mut buf: Vec<i32> = Vec::with_capacity(2 * 4096);
-        for chunk in frames.chunks(4096) {
-            buf.clear();
-            for &f in chunk {
-                buf.push(f as u16 as i16 as i32);
-                buf.push((f >> 16) as u16 as i16 as i32);
+        let channels = format.channels as usize;
+        let mut failed: Option<anyhow::Error> = None;
+        let mut leftover: Vec<i32> = Vec::new();
+        let mut push = |samples: &[i32]| -> Result<()> {
+            // Whole frames only; a part frame waits for the rest.
+            let data: &[i32] = if leftover.is_empty() {
+                samples
+            } else {
+                leftover.extend_from_slice(samples);
+                &leftover
+            };
+            let whole = data.len() / channels * channels;
+            if whole > 0 && ffi::FLAC__stream_encoder_process_interleaved(e, data.as_ptr(), (whole / channels) as u32) == 0 {
+                let err = encoder_error(e, &mut *sink);
+                failed = Some(anyhow!("{err:#}"));
+                return Err(err);
             }
-            if ffi::FLAC__stream_encoder_process_interleaved(e, buf.as_ptr(), chunk.len() as u32) == 0 {
-                return Err(encoder_error(e, sink));
-            }
+            let rest = data[whole..].to_vec();
+            leftover = rest;
+            Ok(())
+        };
+        let fed = feed(&mut push);
+        if let Some(err) = failed {
+            return Err(err);
+        }
+        fed?;
+        if !leftover.is_empty() {
+            bail!("the audio ended part way through a frame");
         }
         if ffi::FLAC__stream_encoder_finish(e) == 0 {
             return Err(encoder_error(e, sink));

@@ -44,7 +44,7 @@ pub enum ServerAction {
 
 #[derive(Subcommand)]
 pub enum OutboxAction {
-    /// Queue albums already in the FLAC library (their folders)
+    /// Queue albums already in the FLAC or Miscellaneous library (their folders)
     Add {
         #[arg(required = true)]
         dirs: Vec<PathBuf>,
@@ -153,9 +153,9 @@ pub fn outbox(action: Option<OutboxAction>) -> Result<bool> {
         let mut names = Vec::new();
         for d in dirs {
             let d = std::fs::canonicalize(&d).unwrap_or(d);
-            let lib = std::fs::canonicalize(&s.flac_dir).unwrap_or(s.flac_dir.clone());
             let mut s2 = s.clone();
-            s2.flac_dir = lib;
+            s2.flac_dir = std::fs::canonicalize(&s.flac_dir).unwrap_or(s.flac_dir.clone());
+            s2.misc_dir = std::fs::canonicalize(&s.misc_dir).unwrap_or(s.misc_dir.clone());
             names.push(outbox::album_name(&s2, &d)?);
         }
         Outbox::update(&s, |o| names.iter().for_each(|n| o.add(n)))?;
@@ -171,9 +171,9 @@ pub fn outbox(action: Option<OutboxAction>) -> Result<bool> {
     }
     for e in &o.albums {
         match &e.state {
-            State::Waiting => println!("waiting  {}  (since {})", e.album, e.added),
-            State::Failed { at, error } => println!("failed   {}  ({at}: {error})", e.album),
-            State::Sent { at } => println!("sent     {}  ({at})", e.album),
+            State::Waiting => println!("waiting  {}  (since {})", outbox::display_name(&e.album), e.added),
+            State::Failed { at, error } => println!("failed   {}  ({at}: {error})", outbox::display_name(&e.album)),
+            State::Sent { at } => println!("sent     {}  ({at})", outbox::display_name(&e.album)),
         }
     }
     println!("{} waiting", o.pending().len());
