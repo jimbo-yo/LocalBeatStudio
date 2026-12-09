@@ -62,7 +62,9 @@ Cargo workspace at the repo root (edition 2024):
   library scan (`library.rs`), tag enrichment (`enrich.rs`, `enrich_review.rs`,
   `acoustid.rs`), prefs/offsets/server settings (`config.rs`), server outbox
   (`outbox.rs`), joining the server (`join.rs`: protocol, WireGuard keys), Subsonic client (`subsonic.rs`, playlists & per-device `localbeatKept` included),
-  matching "Artist - Title" lists to library songs (`song_match.rs`), the server's albums in the
+  matching "Artist - Title" lists to library songs (`song_match.rs`), importing music not ripped
+  here (`import.rs`: group by tags, MusicBrainz/AcoustID proposals, lossless → FLAC (any rate/depth,
+  `flac_encode::write_flac_pcm`), lossy → Miscellaneous as is, queued in the outbox), the server's albums in the
   library + song cache (`server_library.rs`), naming, locks, HTTP (1
   req/s, 503 retries)
 - `platform/` (`localbeat-platform`): CD drives (`drive.rs`, `linux.rs`,
@@ -87,7 +89,8 @@ Cargo workspace at the repo root (edition 2024):
   `player [status|play|pause|toggle|next|prev|seek|shuffle|repeat|queue|playlists|version]`
   (`player_cmd.rs`: the LocalBeat app on the phone, live over adb; `phone::control_call`)
 - `gui/` (`localbeat-studio`, eframe/egui 0.37): pages Library, Rip, Phone,
-  Server (`server_tab.rs`; sender thread `server_push.rs`), Review tags,
+  Server (`server_tab.rs`; sender thread `server_push.rs`), Import (`import_tab.rs`: Add folder/files
+  via rfd, a pasted path or dropped on the window; nothing written until Import), Review tags,
   Repairs, Playlists (`playlists_ui.rs`, server playlists), Settings (`settings_tab.rs`: joining the server, folders, phone,
   prerequisites, drives; opens on a new install; "Server status" window
   `server_status.rs`: the server's fastfetch, disks, library sizes, via
@@ -148,7 +151,7 @@ Cargo workspace at the repo root (edition 2024):
   - Console programs are started with `localbeat_platform::command` (no
     console window flashing up from the GUI)
 - Screenshots / layout work without a disc: `LOCALBEAT_DEMO=1` (also `phone`,
-  `review`, `sr2`, `choice`, `alert`, `repairs`, `playlists`, `playlist`,
+  `review`, `import`, `sr2`, `choice`, `alert`, `repairs`, `playlists`, `playlist`,
   `now`, `now-details`, `now-viz`, `stage`, `stage-particles`,
   `stage-liquid`)
 - Build quirks:
@@ -184,7 +187,8 @@ app reads it: rename only together with that repo).
 - Config `~/.config/rip-cd/` (Windows `%APPDATA%\rip-cd\`): `offsets`,
   `localbeat.json` (prefs, AcoustID application key, `server` settings with
   the music server secret: never in git), `outbox.json` (albums for the
-  server), `server_known_hosts` (the server's pinned SSH host key),
+  server; imported Miscellaneous ones named `Miscellaneous:Artist/Album`, sent to
+  the server's `Miscellaneous/`), `server_known_hosts` (the server's pinned SSH host key),
   `player.json` (playback session), `enrich/` (state + undo backups),
   `superseded.json`
 - Cache `~/.cache/rip-cd/`: `rejected/<Artist - Album>/` (rejected tracks,

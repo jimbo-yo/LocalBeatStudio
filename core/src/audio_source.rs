@@ -61,10 +61,7 @@ pub fn read_info(path: &Path) -> Result<SourceInfo> {
     }
     let track = probed.format.default_track().ok_or_else(|| anyhow!("no audio track"))?;
     let p = &track.codec_params;
-    info.lossless = matches!(
-        p.codec,
-        symphonia::core::codecs::CODEC_TYPE_ALAC | symphonia::core::codecs::CODEC_TYPE_FLAC
-    ) || p.codec.to_string().starts_with("pcm");
+    info.lossless = is_lossless(p.codec);
     if let (Some(frames), Some(rate)) = (p.n_frames, p.sample_rate) {
         let secs = frames as f64 / rate as f64;
         info.seconds = Some(secs);
@@ -74,6 +71,14 @@ pub fn read_info(path: &Path) -> Result<SourceInfo> {
         }
     }
     Ok(info)
+}
+
+/// FLAC, ALAC and integer PCM (WAV, AIFF). Float PCM isn't: FLAC can't hold
+/// it as it is. (`CodecType` prints as a number, not a name.)
+fn is_lossless(codec: symphonia::core::codecs::CodecType) -> bool {
+    use symphonia::core::codecs::*;
+    const INTEGER_PCM: [CodecType; 28] = [CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16BE_PLANAR, CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S16LE_PLANAR, CODEC_TYPE_PCM_S24BE, CODEC_TYPE_PCM_S24BE_PLANAR, CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S24LE_PLANAR, CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32BE_PLANAR, CODEC_TYPE_PCM_S32LE, CODEC_TYPE_PCM_S32LE_PLANAR, CODEC_TYPE_PCM_S8, CODEC_TYPE_PCM_S8_PLANAR, CODEC_TYPE_PCM_U16BE, CODEC_TYPE_PCM_U16BE_PLANAR, CODEC_TYPE_PCM_U16LE, CODEC_TYPE_PCM_U16LE_PLANAR, CODEC_TYPE_PCM_U24BE, CODEC_TYPE_PCM_U24BE_PLANAR, CODEC_TYPE_PCM_U24LE, CODEC_TYPE_PCM_U24LE_PLANAR, CODEC_TYPE_PCM_U32BE, CODEC_TYPE_PCM_U32BE_PLANAR, CODEC_TYPE_PCM_U32LE, CODEC_TYPE_PCM_U32LE_PLANAR, CODEC_TYPE_PCM_U8, CODEC_TYPE_PCM_U8_PLANAR];
+    codec == CODEC_TYPE_FLAC || codec == CODEC_TYPE_ALAC || INTEGER_PCM.contains(&codec)
 }
 
 fn absorb(info: &mut SourceInfo, rev: &MetadataRevision) {
@@ -216,6 +221,91 @@ pub fn decode_float(path: &Path, mut f: impl FnMut(&[f32], u32, u32) -> Result<(
         if !b.samples().is_empty() {
             f(b.samples(), spec.rate, spec.channels.count() as u32)?;
         }
+    }
+    Ok(())
+}
+
+/// A lossless file's audio format, as stored (not as decoded to float).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PcmSpec {
+    pub rate: u32,
+    pub channels: u32,
+    pub bits: u32,
+    pub frames: Option<u64>,
+}
+
+/// The stored format of a file's audio: rate, channels, bits per sample.
+pub fn pcm_spec(path: &Path) -> Result<PcmSpec> {
+    let probed = probe(path)?;
+    let track = probed
+        .format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| anyhow!("no audio track in {}", path.display()))?;
+    let p = &track.codec_params;
+    // ALAC keeps its format in its "magic cookie" (bit depth at byte 5,
+    // channels at 9), which Symphonia doesn't copy into the parameters.
+    let cookie = (p.codec == symphonia::core::codecs::CODEC_TYPE_ALAC).then_some(p.extra_data.as_deref()).flatten().unwrap_or(&[]);
+    let from_cookie = |i: usize| cookie.get(i).copied().map(u32::from).filter(|v| *v > 0);
+    let rate = p.sample_rate.ok_or_else(|| anyhow!("{}: no sample rate", path.display()))?;
+    let channels = p
+        .channels
+        .map(|c| c.count() as u32)
+        .or_else(|| from_cookie(9))
+        .ok_or_else(|| anyhow!("{}: no channel count", path.display()))?;
+    let bits = p
+        .bits_per_sample
+        .or_else(|| from_cookie(5))
+        .or(p.bits_per_coded_sample)
+        .ok_or_else(|| anyhow!("{}: the bit depth isn't known", path.display()))?;
+    Ok(PcmSpec { rate, channels, bits, frames: p.n_frames })
+}
+
+/// Decodes a lossless file to interleaved integer samples of `bits` bits
+/// (as [`pcm_spec`] says), calling `f` per packet. Bit-exact for FLAC, ALAC,
+/// WAV and AIFF: Symphonia scales each sample up to 32 bits and this scales
+/// it back down. Damaged packets are an error here (a lossless copy must be
+/// whole).
+pub fn decode_pcm(path: &Path, bits: u32, mut f: impl FnMut(&[i32]) -> Result<()>) -> Result<()> {
+    let probed = probe(path)?;
+    let mut format: Box<dyn FormatReader> = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| anyhow!("no audio track in {}", path.display()))?;
+    let id = track.id;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .with_context(|| format!("no decoder for {}", path.display()))?;
+    let shift = 32 - bits.clamp(1, 32);
+    let mut buf: Option<SampleBuffer<i32>> = None;
+    let mut out: Vec<i32> = Vec::new();
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(SymError::ResetRequired) => break,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        if packet.track_id() != id {
+            continue;
+        }
+        let audio = decoder.decode(&packet).with_context(|| format!("decoding {}", path.display()))?;
+        let spec = *audio.spec();
+        let needed = audio.capacity() * spec.channels.count();
+        if buf.as_ref().is_none_or(|b| b.capacity() < needed) {
+            buf = Some(SampleBuffer::new(audio.capacity() as u64, spec));
+        }
+        let b = buf.as_mut().unwrap();
+        b.copy_interleaved_ref(audio);
+        if b.samples().is_empty() {
+            continue;
+        }
+        out.clear();
+        out.extend(b.samples().iter().map(|&s| s >> shift));
+        f(&out)?;
     }
     Ok(())
 }

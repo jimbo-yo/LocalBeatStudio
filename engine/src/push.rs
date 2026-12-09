@@ -17,9 +17,6 @@ use localbeat_core::lock;
 use localbeat_core::outbox::{self, Outbox};
 use localbeat_core::subsonic::Subsonic;
 
-/// Where albums go inside the server's music folder (the writer key's root).
-const REMOTE_FLAC: &str = "FLAC";
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     /// On the server, checked.
@@ -254,7 +251,8 @@ fn rsync_args(s: &Settings, sp: &ServerPrefs, rs: &Rsync, local: &Path, album: &
     a.push("-e".into());
     a.push(ssh_command(s, sp, rs).into());
     a.push(src);
-    a.push(format!("{}@{}:{REMOTE_FLAC}/{album}/", sp.user, host_port(sp).0).into());
+    // Inside the server's music folder (the writer key's root).
+    a.push(format!("{}@{}:{}/", sp.user, host_port(sp).0, outbox::remote_dir(album)).into());
     a
 }
 
@@ -328,17 +326,19 @@ pub fn push_album(s: &Settings, sp: &ServerPrefs, album: &str) -> Outcome {
 }
 
 /// The album's name and artist as the server's catalogue shows them (from
-/// its first FLAC).
+/// its first song).
 fn album_tags(dir: &Path) -> Option<(String, String)> {
-    let mut flacs: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+    use localbeat_core::audio_source::{AUDIO_EXTENSIONS, read_info};
+    let mut songs: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("flac")))
+        .filter(|p| p.extension().is_some_and(|x| AUDIO_EXTENSIONS.iter().any(|a| x.eq_ignore_ascii_case(a))))
         .collect();
-    flacs.sort();
-    let f = localbeat_core::flacfile::read_tags(flacs.first()?).ok()?;
-    let album = f.tag("ALBUM")?.to_string();
-    let artist = f.tag("ALBUMARTIST").or_else(|| f.tag("ARTIST")).unwrap_or("").to_string();
+    songs.sort();
+    let info = read_info(songs.first()?).ok()?;
+    let tag = |k: &str| info.tags.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let album = tag("ALBUM")?.to_string();
+    let artist = tag("ALBUMARTIST").or_else(|| tag("ARTIST")).unwrap_or("").to_string();
     Some((artist, album))
 }
 
@@ -548,6 +548,8 @@ mod tests {
         let o = rsync_args(&s, &other, &native(), Path::new("/m/A/B"), "A/B", false);
         assert_eq!(o[o.len() - 1].to_string_lossy(), "musicuser@127.0.0.1:FLAC/A/B/");
         assert!(c.iter().any(|x| x == "--checksum") && c.iter().any(|x| x == "--dry-run"));
+        let m = rsync_args(&s, &prefs(), &native(), Path::new("/m/Misc/A/B"), "Miscellaneous:A/B", false);
+        assert_eq!(m[m.len() - 1].to_string_lossy(), "musicuser@192.168.1.10:Miscellaneous/A/B/");
     }
 
     #[test]

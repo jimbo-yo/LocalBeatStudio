@@ -23,6 +23,7 @@ use localbeat_platform::phone_notify;
 mod ai_enrich_tab;
 mod cover_cache;
 mod cover_tab;
+mod import_tab;
 mod invite_ui;
 mod library_ui;
 mod media_keys;
@@ -48,6 +49,7 @@ enum Tab {
     AiEnrich,
     Covers,
     Review,
+    Import,
     Server,
     Settings,
 }
@@ -254,6 +256,7 @@ struct App {
     ai_enrich: ai_enrich_tab::AiEnrichTab,
     covers: cover_tab::CoverTab,
     review: review_tab::ReviewTab,
+    import: import_tab::ImportTab,
     repairs: repairs_tab::RepairsTab,
     /// Running Ejects: drive (None = every idle drive) and the result.
     eject: Vec<(Option<String>, Receiver<Vec<String>>)>,
@@ -327,6 +330,7 @@ impl App {
             ai_enrich: ai_enrich_tab::AiEnrichTab::new(),
             covers: cover_tab::CoverTab::new(),
             review: review_tab::ReviewTab::new(),
+            import: import_tab::ImportTab::new(),
             repairs: repairs_tab::RepairsTab::new(),
             eject: Vec::new(),
             drive_action: None,
@@ -371,6 +375,7 @@ impl App {
                 "ai" | "ai-enrich" => Tab::AiEnrich,
                 "repairs" => Tab::Repairs,
                 "review" => Tab::Review,
+                "import" => Tab::Import,
                 "server" => Tab::Server,
                 "1" | "sr2" | "choice" | "alert" => Tab::Rip,
                 _ => Tab::Library,
@@ -382,6 +387,9 @@ impl App {
             }
             if demo == "invite" {
                 app.invites.open_demo();
+            }
+            if demo == "import" {
+                app.import.open_demo(&app.ctx);
             }
             app.library.demo = Some(demo.clone());
             app.session = vec![(true, "Radiohead – OK Computer: 12/12".into()), (false, "Lenny Kravitz – Let Love Rule: 11/12".into())];
@@ -697,6 +705,14 @@ impl App {
                     ui.add_space(8.0);
                     theme::section_label(ui, "Tools");
                 });
+                let n = self.import.waiting();
+                let n_text = n.to_string();
+                if theme::nav_item(ui, theme::Icon::Folder, "Import", self.tab == Tab::Import, (n > 0).then_some((n_text.as_str(), p.faint)))
+                    .on_hover_text("Bring in music that wasn't ripped here: downloads, purchases, other rips")
+                    .clicked()
+                {
+                    self.tab = Tab::Import;
+                }
                 let ai_pending = self.ai_enrich.pending_count(&self.settings);
                 let ai_n = ai_pending.to_string();
                 let ai_status = (ai_pending > 0).then_some((ai_n.as_str(), theme::ACCENT));
@@ -1175,6 +1191,19 @@ impl App {
         for line in self.review.poll(ctx) {
             self.log(line);
         }
+        for line in self.import.poll(&self.settings, &self.prefs, ctx) {
+            self.log(line);
+        }
+        if self.import.take_imported() {
+            self.library.rescan(ctx);
+            self.pusher.kick();
+        }
+        // Folders and files dropped on the window: imported (admin computers).
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if !dropped.is_empty() && self.prefs.is_admin() {
+            self.tab = Tab::Import;
+            self.import.add_paths(&self.settings, &self.prefs, dropped, ctx);
+        }
         for line in self.ai_enrich.poll(&self.settings, ctx) {
             self.log(line);
         }
@@ -1320,6 +1349,19 @@ impl App {
                     |_| {},
                 );
                 lines = self.covers.ui(ui, &self.settings, &self.prefs, lib);
+            });
+            for l in lines {
+                self.log(l);
+            }
+            self.choice_window(ctx);
+            return;
+        }
+        if self.tab == Tab::Import {
+            let mut lines = Vec::new();
+            let lib = self.library.lib.clone();
+            egui::CentralPanel::default().frame(page).show(ui, |ui| {
+                theme::page_header(ui, "Import", "Music that wasn't ripped here, named and tagged like a rip and sent to the server", |_| {});
+                lines = self.import.ui(ui, &self.settings, &self.prefs, lib.as_deref());
             });
             for l in lines {
                 self.log(l);

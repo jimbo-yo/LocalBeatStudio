@@ -23,6 +23,8 @@ souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] 
 anyhow.workspace = true
 eframe = "0.37"
 pollster = "1"
+# "Add folder…" / "Add files…" on the Import page (XDG portal on Linux: no GTK).
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 qrcode = { version = "0.14", default-features = false }
