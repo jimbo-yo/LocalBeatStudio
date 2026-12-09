@@ -36,6 +36,7 @@ mod server_status;
 mod settings_tab;
 mod theme;
 mod visualizer;
+mod viz_gpu;
 mod welcome_ui;
 
 #[derive(PartialEq, Clone, Copy)]
@@ -73,6 +74,7 @@ fn main() -> eframe::Result {
     };
     eframe::run_native("LocalBeat Studio", options, Box::new(|cc| {
         theme::apply(&cc.egui_ctx);
+        viz_gpu::init(cc.wgpu_render_state.as_ref(), visualizer::BANDS);
         Ok(Box::new(App::new(cc.egui_ctx.clone(), media_keys::window_handle(cc))))
     }))
 }

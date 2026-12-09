@@ -35,7 +35,9 @@ with `suffix` flac, or a phone copy tagged `LOCALBEAT_SOURCE=CD` (written by
 
 ## Development environment
 
-- Tested on Linux (Fedora, Ubuntu) and Windows (MSVC). Personal machine/SSH
+- Tested on Linux (Fedora, Ubuntu) and Windows (MSVC). The minimum machine
+  from 2026-12-09 is the Intel Xe laptop (everything moved to it); Studio
+  must still run without a GPU (the visualizer falls back). Personal machine/SSH
   details live in `CLAUDE.local.md` (gitignored).
 - **Windows checkouts have CRLF line endings** (git `core.autocrlf=true`;
   the committed files are LF). Scripts or config copied from one to WSL, the Mac server or another Linux machine break. Copy from git instead (`git show
@@ -93,10 +95,16 @@ Cargo workspace at the repo root (edition 2024):
   and the rip watcher only on an admin computer (`Prefs::role`,
   docs/joining.md); MPRIS (`media_keys.rs`); visualisations (`visualizer.rs`:
   spectrum strip in the player bar, Now Playing's Visualizer tab with
-  Terrain / Particles / Spectrum / Scope in the cover's colours with beat
-  pulses, all drawn with egui's painter (no shaders yet); the stage
+  Terrain / Particles / Liquid / Spectrum / Scope in the cover's colours
+  with beat pulses. Terrain, Particles and Liquid run on the GPU
+  (`viz_gpu.rs` + `viz.wgsl`: wgpu shaders through an egui paint callback,
+  drawn off-screen with a depth buffer, then copied in; Liquid = feedback
+  between two images). No usable GPU (software adapter such as llvmpipe,
+  shaders refused, or `LOCALBEAT_VIZ=cpu`) = Terrain/Particles drawn with
+  egui's painter and no Liquid; `LOCALBEAT_VIZ=gpu` forces the GPU path
+  (screenshots in a VM). The activity log says which; the stage
   (`LibraryUi::stage_ui`: Fill window or Full screen / F11 / double-click,
-  song card, keys Esc F ↑↓ 1-4 C Space ←→, auto-cycle; style + auto-cycle
+  song card, keys Esc F ↑↓ 1-5 C Space ←→, auto-cycle; style + auto-cycle
   saved in player.json); waveform seek bars, outlines decoded on a
   background thread per song); design system "Listening Room" in
   `theme.rs` (shared with the phone app; replaced "Prism" on 2026-12-08)
@@ -141,7 +149,8 @@ Cargo workspace at the repo root (edition 2024):
     console window flashing up from the GUI)
 - Screenshots / layout work without a disc: `LOCALBEAT_DEMO=1` (also `phone`,
   `review`, `sr2`, `choice`, `alert`, `repairs`, `playlists`, `playlist`,
-  `now`, `now-details`, `now-viz`, `stage`, `stage-particles`)
+  `now`, `now-details`, `now-viz`, `stage`, `stage-particles`,
+  `stage-liquid`)
 - Build quirks:
   - Fedora: `.cargo/config.toml` points `CMAKE_x86_64_unknown_linux_gnu` at
     `tools/cmake-libdir-lib` (adds `-DCMAKE_INSTALL_LIBDIR=lib` and turns off

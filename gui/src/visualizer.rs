@@ -20,7 +20,7 @@ use crate::theme::{self, BRASS, BRASS_DARK, SAGE};
 
 /// Bands the analyser computes; the player-bar strip shows fewer (each the
 /// loudest of a group).
-const BANDS: usize = 48;
+pub const BANDS: usize = 48;
 /// Rows of spectrum history in the terrain, and how often one is added.
 const ROWS: usize = 48;
 const ROW_EVERY: f32 = 1.0 / 30.0;
@@ -35,17 +35,26 @@ pub enum Mode {
     #[default]
     Terrain,
     Particles,
+    /// Needs the GPU (viz_gpu.rs).
+    Liquid,
     Spectrum,
     Scope,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 4] = [Mode::Terrain, Mode::Particles, Mode::Spectrum, Mode::Scope];
+    const ALL: [Mode; 5] = [Mode::Terrain, Mode::Particles, Mode::Liquid, Mode::Spectrum, Mode::Scope];
+
+    /// The styles this computer can draw (Liquid only with the GPU).
+    pub fn available() -> Vec<Mode> {
+        let gpu = crate::viz_gpu::available();
+        Mode::ALL.into_iter().filter(|&m| gpu || m != Mode::Liquid).collect()
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             Mode::Terrain => "Terrain",
             Mode::Particles => "Particles",
+            Mode::Liquid => "Liquid",
             Mode::Spectrum => "Spectrum",
             Mode::Scope => "Scope",
         }
@@ -53,8 +62,12 @@ impl Mode {
 
     /// The next (or with `by` = -1, previous) style, wrapping round.
     pub fn step(self, by: i32) -> Mode {
-        let i = Mode::ALL.iter().position(|&m| m == self).unwrap_or(0) as i32;
-        Mode::ALL[(i + by).rem_euclid(Mode::ALL.len() as i32) as usize]
+        Self::step_in(&Mode::available(), self, by)
+    }
+
+    fn step_in(list: &[Mode], from: Mode, by: i32) -> Mode {
+        let i = list.iter().position(|&m| m == from).unwrap_or(0) as i32;
+        list[(i + by).rem_euclid(list.len() as i32) as usize]
     }
 }
 
@@ -157,6 +170,8 @@ pub struct Visualizer {
     last_head: u64,
     last_pass: Option<u64>,
     last_time: f64,
+    /// Seconds between the last two frames.
+    dt: f32,
     pub mode: Mode,
     /// Terrain rows, newest first, and time since the newest was added.
     history: VecDeque<Vec<f32>>,
@@ -169,8 +184,13 @@ pub struct Visualizer {
     energy: f32,
     live: f32,
     particles: Vec<Particle>,
-    /// Particle field rotation (radians).
+    /// Particle field rotation (radians), and how far it has flown (the
+    /// GPU field's position).
     spin: f32,
+    travel: f32,
+    /// Bass and mids (smoothed), for the GPU styles.
+    bass: f32,
+    mids: f32,
     rng: u32,
     colours: Colours,
 }
@@ -184,8 +204,9 @@ impl Default for Visualizer {
             last_head: 0,
             last_pass: None,
             last_time: 0.0,
+            dt: 0.0,
             mode: Mode::default(),
-            history: VecDeque::with_capacity(ROWS + 1),
+            history: VecDeque::with_capacity(crate::viz_gpu::ROWS + 1),
             row_clock: 0.0,
             beats: BeatDetector::default(),
             beat: 0.0,
@@ -193,6 +214,9 @@ impl Default for Visualizer {
             live: 0.0,
             particles: Vec::with_capacity(PARTICLES),
             spin: 0.0,
+            travel: 0.0,
+            bass: 0.0,
+            mids: 0.0,
             rng: 0x9E37_79B9,
             colours: BRASS_COLOURS,
         };
@@ -240,6 +264,7 @@ impl Visualizer {
             let now = ctx.input(|i| i.time);
             let dt = if self.last_time == 0.0 { 0.0 } else { ((now - self.last_time) as f32).min(0.25) };
             self.last_time = now;
+            self.dt = dt;
             let (head, rate) = player.scope(&mut self.fresh);
             let fresh = head != self.last_head;
             if fresh {
@@ -283,13 +308,19 @@ impl Visualizer {
             while self.row_clock >= ROW_EVERY {
                 self.row_clock -= ROW_EVERY;
                 self.history.push_front(self.spectrum.bands().to_vec());
-                self.history.truncate(ROWS);
+                // The GPU terrain shows more history than the drawn one.
+                self.history.truncate(crate::viz_gpu::ROWS);
             }
         }
         // Particles fly at the camera, faster with the music and on beats.
         let speed = (0.35 + 1.8 * self.energy + 3.0 * self.beat) * self.live;
         let mid = bands[BANDS / 3..2 * BANDS / 3].iter().sum::<f32>() / (BANDS / 3) as f32;
+        let bass = bands[..5].iter().sum::<f32>() / 5.0;
+        let k = 1.0 - (-dt / 0.12).exp();
+        self.mids += (mid - self.mids) * k;
+        self.bass += (bass - self.bass) * k;
         self.spin += dt * (0.05 + 0.6 * mid) * self.live;
+        self.travel = (self.travel + speed * dt) % 4000.0;
         for i in 0..self.particles.len() {
             self.particles[i].z -= speed * dt;
             if self.particles[i].z < 0.05 {
@@ -358,8 +389,23 @@ impl Visualizer {
         self.follow_colours(accent, dt);
         let painter = ui.painter_at(rect);
         let dark = ui.visuals().dark_mode;
+        let gpu = crate::viz_gpu::available();
+        let style = match self.mode {
+            Mode::Terrain => Some(crate::viz_gpu::Style::Terrain),
+            Mode::Particles => Some(crate::viz_gpu::Style::Particles),
+            Mode::Liquid => Some(crate::viz_gpu::Style::Liquid),
+            _ => None,
+        };
+        if gpu && let Some(style) = style {
+            let ppp = ui.ctx().pixels_per_point();
+            let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
+            let frame = self.gpu_frame(style, size);
+            painter.add(eframe::egui_wgpu::Callback::new_paint_callback(rect, frame));
+            return;
+        }
         match self.mode {
-            Mode::Terrain => self.paint_terrain(&painter, rect, framed),
+            // Liquid without the GPU (a saved style on another computer).
+            Mode::Terrain | Mode::Liquid => self.paint_terrain(&painter, rect, framed),
             Mode::Particles => self.paint_particles(&painter, rect, framed),
             Mode::Spectrum => {
                 if !framed {
@@ -374,6 +420,37 @@ impl Visualizer {
                 paint_scope(&painter, rect, &self.samples, dark || !framed)
             }
         }
+    }
+
+    /// What the GPU styles need this frame.
+    fn gpu_frame(&self, style: crate::viz_gpu::Style, size: [u32; 2]) -> crate::viz_gpu::Frame {
+        use crate::viz_gpu::{Frame, Params, ROWS as GPU_ROWS};
+        let c = &self.colours;
+        let rgb = |c: Color32| [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0];
+        let mut history = Vec::with_capacity(BANDS * GPU_ROWS);
+        for row in self.history.iter().take(GPU_ROWS) {
+            history.extend_from_slice(&row[..BANDS.min(row.len())]);
+            history.resize(history.len().next_multiple_of(BANDS), 0.0);
+        }
+        let speed = 0.35 + 1.8 * self.energy + 3.0 * self.beat;
+        let p = Params {
+            colours: [rgb(c.sky), rgb(c.horizon), rgb(c.ground), rgb(c.low), rgb(c.mid), rgb(c.high), rgb(c.spark)],
+            time: self.last_time as f32,
+            beat: self.beat,
+            energy: self.energy,
+            live: self.live,
+            travel: self.travel,
+            spin: self.spin,
+            row_frac: (self.row_clock / ROW_EVERY).clamp(0.0, 1.0),
+            rows: self.history.len().min(GPU_ROWS),
+            bands: BANDS,
+            tail: speed * 0.035 * self.live,
+            bass: self.bass,
+            mids: self.mids,
+            dt: self.dt,
+        };
+        let wave = self.samples[self.samples.len().saturating_sub(1024)..].to_vec();
+        Frame::new(style, size, &p, history, wave)
     }
 
     /// Background: sky darkening upwards from a glow at the horizon.
@@ -404,7 +481,7 @@ impl Visualizer {
             painter.circle_filled(pos2(centre_x, horizon), r, with_alpha(c.high, 0.035 + 0.03 * self.beat));
         }
         painter.circle_filled(pos2(centre_x, horizon), sun_r, theme::lerp(c.mid, c.high, 0.5 + 0.5 * self.beat));
-        let n = self.history.len();
+        let n = self.history.len().min(ROWS);
         if n == 0 {
             return;
         }
@@ -700,8 +777,11 @@ mod tests {
 
     #[test]
     fn styles_wrap_round() {
-        assert_eq!(Mode::Terrain.step(-1), Mode::Scope);
-        assert_eq!(Mode::Scope.step(1), Mode::Terrain);
+        assert_eq!(Mode::step_in(&Mode::ALL, Mode::Terrain, -1), Mode::Scope);
+        assert_eq!(Mode::step_in(&Mode::ALL, Mode::Scope, 1), Mode::Terrain);
+        assert_eq!(Mode::step_in(&Mode::ALL, Mode::Particles, 1), Mode::Liquid);
+        let no_gpu = [Mode::Terrain, Mode::Particles, Mode::Spectrum, Mode::Scope];
+        assert_eq!(Mode::step_in(&no_gpu, Mode::Particles, 1), Mode::Spectrum);
         assert_eq!(serde_json::to_string(&Mode::Particles).unwrap(), "\"particles\"");
     }
 }

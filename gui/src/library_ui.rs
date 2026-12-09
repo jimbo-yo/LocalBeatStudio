@@ -319,7 +319,7 @@ impl LibraryUi {
             sort: AlbumSort::Artist,
             last: Status::default(),
             actions: Vec::new(),
-            log: media_err.into_iter().collect(),
+            log: media_err.into_iter().chain([crate::viz_gpu::status_line()]).collect(),
             demo: None,
             bar_top: None,
             saved: Some(session),
@@ -724,10 +724,13 @@ impl LibraryUi {
                     self.now_tab = NowTab::Visualizer;
                 }
             }
-            "stage" | "stage-particles" => {
+            "stage" | "stage-particles" | "stage-liquid" => {
                 self.play(lib.albums[ok].songs.clone(), 3);
                 if demo == "stage-particles" {
                     self.viz.mode = crate::visualizer::Mode::Particles;
+                }
+                if demo == "stage-liquid" {
+                    self.viz.mode = crate::visualizer::Mode::Liquid;
                 }
                 self.open_stage(false);
             }
@@ -1944,12 +1947,12 @@ impl LibraryUi {
         }
     }
 
-    /// Esc, F / F11, Space, ←/→ seek, ↑/↓ or 1-4 style, C auto-cycle.
+    /// Esc, F / F11, Space, ←/→ seek, ↑/↓ or 1-5 style, C auto-cycle.
     fn stage_keys(&mut self, ctx: &egui::Context) {
         use egui::Key;
         let (now, esc, full, space, left, right, up, down, cycle, pick) = ctx.input(|i| {
             let k = |key| i.key_pressed(key);
-            let pick = [Key::Num1, Key::Num2, Key::Num3, Key::Num4].iter().position(|&n| k(n));
+            let pick = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5].iter().position(|&n| k(n));
             (i.time, k(Key::Escape), k(Key::F) || k(Key::F11), k(Key::Space), k(Key::ArrowLeft), k(Key::ArrowRight), k(Key::ArrowUp), k(Key::ArrowDown), k(Key::C), pick)
         });
         if esc {
@@ -1973,7 +1976,9 @@ impl LibraryUi {
             self.set_style(self.viz.mode.step(if up { -1 } else { 1 }), now);
         }
         if let Some(i) = pick {
-            self.set_style(crate::visualizer::Mode::ALL[i], now);
+            if let Some(&m) = crate::visualizer::Mode::available().get(i) {
+                self.set_style(m, now);
+            }
         }
         if cycle {
             self.viz_cycle = !self.viz_cycle;
@@ -2432,7 +2437,7 @@ impl LibraryUi {
             if self.now_tab == NowTab::Visualizer {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    for mode in crate::visualizer::Mode::ALL {
+                    for mode in crate::visualizer::Mode::available() {
                         if text_link(ui, mode.label(), self.viz.mode == mode).clicked() {
                             self.viz.mode = mode;
                         }
