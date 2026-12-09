@@ -88,6 +88,8 @@ pub struct Spectrum {
     im: Vec<f32>,
     mags: Vec<f32>,
     bands: Vec<f32>,
+    /// The last block's levels, unsmoothed (for beat detection).
+    raw: Vec<f32>,
     peaks: Vec<f32>,
     /// Seconds each peak has been held.
     held: Vec<f32>,
@@ -113,6 +115,7 @@ impl Spectrum {
             im: vec![0.0; n],
             mags: vec![0.0; n / 2 + 1],
             bands: vec![0.0; bands],
+            raw: vec![0.0; bands],
             peaks: vec![0.0; bands],
             held: vec![0.0; bands],
         }
@@ -120,6 +123,11 @@ impl Spectrum {
 
     pub fn bands(&self) -> &[f32] {
         &self.bands
+    }
+
+    /// The newest block's levels before smoothing.
+    pub fn raw(&self) -> &[f32] {
+        &self.raw
     }
 
     pub fn peaks(&self) -> &[f32] {
@@ -136,12 +144,14 @@ impl Spectrum {
     pub fn update(&mut self, samples: &[f32], rate: u32, dt: f32) {
         let target = self.levels(samples, rate);
         self.follow(&target, dt);
+        self.raw = target;
     }
 
     /// No new audio (paused, stopped): let everything fall.
     pub fn decay(&mut self, dt: f32) {
         let zero = vec![0.0; self.bands.len()];
         self.follow(&zero, dt);
+        self.raw = zero;
     }
 
     /// Each band's level (0..1) in this block, unsmoothed.
@@ -206,6 +216,35 @@ impl Spectrum {
                 }
             }
         }
+    }
+}
+
+/// Finds kicks: a band level (usually the bass) jumping well above its
+/// recent average. At most one beat per 0.25 s (no double triggers).
+pub struct BeatDetector {
+    /// Slow average of the level (~0.6 s).
+    avg: f32,
+    /// Seconds since the last beat.
+    since: f32,
+}
+
+impl Default for BeatDetector {
+    fn default() -> Self {
+        BeatDetector { avg: 0.0, since: 1.0 }
+    }
+}
+
+impl BeatDetector {
+    /// Feeds the newest level (0..1), `dt` seconds after the last; true on a beat.
+    pub fn update(&mut self, level: f32, dt: f32) -> bool {
+        let dt = dt.clamp(0.0, 0.25);
+        self.since += dt;
+        let beat = level > 0.25 && level > self.avg * 1.25 + 0.06 && self.since > 0.25;
+        if beat {
+            self.since = 0.0;
+        }
+        self.avg += (level - self.avg) * (1.0 - (-dt / 0.6).exp());
+        beat
     }
 }
 
@@ -341,6 +380,21 @@ mod tests {
             s.decay(0.05);
         }
         assert!(!s.active());
+    }
+
+    #[test]
+    fn beats_on_kicks_not_on_a_steady_level() {
+        let dt = 1.0 / 60.0;
+        let mut d = BeatDetector::default();
+        // A steady loud level: beats while the average catches up, then none.
+        let steady = (0..300).filter(|&i| d.update(0.7, dt) && i >= 60).count();
+        assert_eq!(steady, 0);
+        // Kicks twice a second over a quieter bed: one beat each (after the
+        // first half second, while the average settles).
+        let mut d = BeatDetector::default();
+        let beats: Vec<usize> = (0..300).filter(|&i| d.update(if i % 30 < 3 { 0.9 } else { 0.35 }, dt) && i >= 30).collect();
+        assert_eq!(beats.len(), 9, "{beats:?}");
+        assert!(beats.iter().all(|i| i % 30 < 3), "only on the kicks: {beats:?}");
     }
 
     #[test]

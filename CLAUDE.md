@@ -93,8 +93,12 @@ Cargo workspace at the repo root (edition 2024):
   and the rip watcher only on an admin computer (`Prefs::role`,
   docs/joining.md); MPRIS (`media_keys.rs`); visualisations (`visualizer.rs`:
   spectrum strip in the player bar, Now Playing's Visualizer tab with
-  Spectrum / Scope, waveform seek bars, outlines decoded on a background
-  thread per song); design system "Listening Room" in
+  Terrain / Particles / Spectrum / Scope in the cover's colours with beat
+  pulses, all drawn with egui's painter (no shaders yet); the stage
+  (`LibraryUi::stage_ui`: Fill window or Full screen / F11 / double-click,
+  song card, keys Esc F ↑↓ 1-4 C Space ←→, auto-cycle; style + auto-cycle
+  saved in player.json); waveform seek bars, outlines decoded on a
+  background thread per song); design system "Listening Room" in
   `theme.rs` (shared with the phone app; replaced "Prism" on 2026-12-08)
 - `tools/`: `install-linux.sh`, `install-windows.ps1`, `cmake-libdir-lib` (Fedora build fix),
   `import-tunnel.py NAME` (a laptop's WireGuard tunnel to the server +
@@ -137,7 +141,7 @@ Cargo workspace at the repo root (edition 2024):
     console window flashing up from the GUI)
 - Screenshots / layout work without a disc: `LOCALBEAT_DEMO=1` (also `phone`,
   `review`, `sr2`, `choice`, `alert`, `repairs`, `playlists`, `playlist`,
-  `now`, `now-details`, `now-viz`)
+  `now`, `now-details`, `now-viz`, `stage`, `stage-particles`)
 - Build quirks:
   - Fedora: `.cargo/config.toml` points `CMAKE_x86_64_unknown_linux_gnu` at
     `tools/cmake-libdir-lib` (adds `-DCMAKE_INSTALL_LIBDIR=lib` and turns off

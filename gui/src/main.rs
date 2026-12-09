@@ -1221,6 +1221,11 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
+        // The visualizer over everything (Now Playing's Fill window / Full screen).
+        if self.library.stage_open() {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(egui::Color32::BLACK)).show(ui, |ui| self.library.stage_ui(ui));
+            return;
+        }
         // The full-size Now Playing view has its own controls: no bar then.
         let full_player = self.tab == Tab::Library && self.library.is_now_open();
         if !full_player {
