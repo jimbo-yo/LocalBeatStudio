@@ -61,6 +61,7 @@ struct NameDialog {
 enum NowTab {
     Queue,
     Details,
+    Visualizer,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -201,6 +202,9 @@ pub struct LibraryUi {
     queue_drag: Option<usize>,
     volume: f32,
     seek_preview: Option<f32>,
+    /// Live spectrum bars and the songs' waveforms for the seek bar.
+    viz: crate::visualizer::Visualizer,
+    waves: crate::visualizer::Waveforms,
     sort: AlbumSort,
     /// The last status, to notice the end of the queue (repeat).
     last: Status,
@@ -283,6 +287,8 @@ impl LibraryUi {
             queue_drag: None,
             volume,
             seek_preview: None,
+            viz: Default::default(),
+            waves: Default::default(),
             sort: AlbumSort::Artist,
             last: Status::default(),
             actions: Vec::new(),
@@ -677,11 +683,14 @@ impl LibraryUi {
                 self.play(lib.albums[ok].songs.clone(), 3);
                 self.queue_open = true;
             }
-            "now" | "now-details" => {
+            "now" | "now-details" | "now-viz" => {
                 self.play(lib.albums[ok].songs.clone(), 3);
                 self.open_now();
                 if demo == "now-details" {
                     self.now_tab = NowTab::Details;
+                }
+                if demo == "now-viz" {
+                    self.now_tab = NowTab::Visualizer;
                 }
             }
             "search" => {
@@ -1899,8 +1908,10 @@ impl LibraryUi {
                 }
             });
         });
-        // Right: format, volume, queue.
-        let right = Rect::from_min_max(pos2(full.right() - 300.0, full.top()), full.max);
+        // Right: format, volume, queue (and the visualizer strip if there's room).
+        let mini_viz = full.width() >= 1040.0;
+        let right_w = if mini_viz { 380.0 } else { 300.0 };
+        let right = Rect::from_min_max(pos2(full.right() - right_w, full.top()), full.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
             let q = theme::icon_button(ui, Icon::Queue, 34.0, "Queue");
             if self.queue_open {
@@ -1928,9 +1939,17 @@ impl LibraryUi {
                 theme::badge(ui, &text, if f.lossless { theme::SAGE } else { p.dim })
                     .on_hover_text(if f.lossless { "Lossless: exactly what's on the CD" } else { "Lossy (compressed) file" });
             }
+            if mini_viz {
+                ui.add_space(12.0);
+                if self.viz.mini(ui, &self.player, vec2(64.0, 26.0)).clicked() && song.is_some() {
+                    self.now_tab = NowTab::Visualizer;
+                    self.open_now();
+                    self.show_library = true;
+                }
+            }
         });
         // Centre: transport and seek bar.
-        let mid_w = (full.width() - 320.0 - 300.0).clamp(240.0, 640.0);
+        let mid_w = (full.width() - 320.0 - right_w).clamp(240.0, 640.0);
         let mid = Rect::from_center_size(full.center(), vec2(mid_w, full.height()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(mid).layout(egui::Layout::top_down(egui::Align::Center)), |ui| {
             ui.add_space(2.0);
@@ -1974,7 +1993,7 @@ impl LibraryUi {
                 }
                 self.mode_marks(ui, &sh, &rp, 2.0);
             });
-            ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 // Paused or not started yet (a queue restored at start), the player
                 // knows no length: use the library's.
                 let dur = s.duration.or_else(|| song.as_ref().map(|(_, x)| x.seconds).filter(|&d| d > 0.0)).unwrap_or(0.0);
@@ -1983,7 +2002,10 @@ impl LibraryUi {
                 ui.label(label(pos));
                 let w = ui.available_width() - 48.0;
                 let frac = if dur > 0.0 { (s.position / dur) as f32 } else { 0.0 };
-                if let Some(f) = theme::seek_bar(ui, w, frac, &mut self.seek_preview) && dur > 0.0 {
+                let wave = song.as_ref().and_then(|(_, x)| self.waves.get(ui.ctx(), &x.path));
+                if let Some(f) = crate::visualizer::wave_seek_bar(ui, w, 18.0, frac, &mut self.seek_preview, wave.as_deref().map(|v| v.as_slice()))
+                    && dur > 0.0
+                {
                     self.player.seek(f as f64 * dur);
                 }
                 ui.label(label(dur));
@@ -2088,7 +2110,7 @@ impl LibraryUi {
             });
             ui.add_space(10.0);
             // Seek bar, full width of the cover.
-            ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
                 // Paused or not started yet (a queue restored at start), the player
                 // knows no length: use the library's.
@@ -2097,7 +2119,11 @@ impl LibraryUi {
                 let label = |t: f64| egui::RichText::new(mmss(t)).font(egui::FontId::monospace(12.5)).color(p.dim);
                 ui.label(label(pos));
                 let frac = if dur > 0.0 { (s.position / dur) as f32 } else { 0.0 };
-                if let Some(f) = theme::seek_bar(ui, (w - 96.0).max(80.0), frac, &mut self.seek_preview) && dur > 0.0 {
+                let wave = self.waves.get(ui.ctx(), &x.path);
+                let wave = wave.as_deref().map(|v| v.as_slice());
+                if let Some(f) = crate::visualizer::wave_seek_bar(ui, (w - 96.0).max(80.0), 36.0, frac, &mut self.seek_preview, wave)
+                    && dur > 0.0
+                {
                     self.player.seek(f as f64 * dur);
                 }
                 ui.label(label(dur));
@@ -2152,7 +2178,7 @@ impl LibraryUi {
         // ---- right: Queue / Details
         ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
             ui.horizontal(|ui| {
-                for (tab, label) in [(NowTab::Queue, "Queue"), (NowTab::Details, "Details")] {
+                for (tab, label) in [(NowTab::Queue, "Queue"), (NowTab::Details, "Details"), (NowTab::Visualizer, "Visualizer")] {
                     let on = self.now_tab == tab;
                     let text = egui::RichText::new(label).font(if on { theme::bold(18.0) } else { theme::medium(18.0) }).color(if on { p.text } else { p.faint });
                     let r = ui.add(egui::Label::new(text).sense(Sense::click()));
@@ -2168,11 +2194,34 @@ impl LibraryUi {
                     }
                     ui.add_space(16.0);
                 }
+                if self.now_tab == NowTab::Visualizer {
+                    use crate::visualizer::Mode;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        for (mode, label) in [(Mode::Scope, "Scope"), (Mode::Spectrum, "Spectrum")] {
+                            let on = self.viz.mode == mode;
+                            let text = egui::RichText::new(label).font(theme::medium(13.5)).color(if on { theme::link(ui) } else { p.faint });
+                            let r = ui.add(egui::Label::new(text).sense(Sense::click()));
+                            if r.clicked() {
+                                self.viz.mode = mode;
+                            }
+                            if r.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
+                }
             });
             ui.add_space(12.0);
             match self.now_tab {
                 NowTab::Queue => self.now_queue(ui, lib),
                 NowTab::Details => self.now_details(ui, &x, si),
+                NowTab::Visualizer => {
+                    let r = ui.available_rect_before_wrap();
+                    let r = Rect::from_min_max(r.min, pos2(r.right(), r.bottom().min(r.top() + r.width() * 0.75))).shrink2(vec2(0.0, 8.0));
+                    ui.allocate_rect(r, Sense::hover());
+                    self.viz.big(ui, &self.player, r);
+                }
             }
         });
         self.run_actions();

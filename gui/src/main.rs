@@ -35,6 +35,7 @@ mod server_push;
 mod server_status;
 mod settings_tab;
 mod theme;
+mod visualizer;
 mod welcome_ui;
 
 #[derive(PartialEq, Clone, Copy)]

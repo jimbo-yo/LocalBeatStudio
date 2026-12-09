@@ -15,6 +15,8 @@ pub struct Shared {
     pub consumed: AtomicU64,
     /// Volume as f32 bits (0..1).
     pub volume: AtomicU32,
+    /// What was played, for the visualiser.
+    pub scope: crate::visual::Scope,
 }
 
 impl Shared {
@@ -91,6 +93,7 @@ impl Renderer {
             for (i, s) in a.iter().chain(b.iter()).enumerate() {
                 put(i, *s);
             }
+            self.shared.scope.write(a.iter().chain(b.iter()).copied());
             chunk.commit_all();
         }
     }

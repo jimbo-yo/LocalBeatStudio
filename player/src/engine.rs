@@ -442,6 +442,7 @@ impl Engine {
         let mut make = |channels: usize| Renderer::new(consumer.take().expect("one renderer"), shared.clone(), channels);
         match self.backend.open(rate, &mut make) {
             Ok((real, handle)) => {
+                self.shared.scope.rate.store(real, Ordering::Relaxed);
                 self.written = self.consumed();
                 self.out = Some(Out { _handle: handle, producer, rate: real, requested: rate });
                 self.set_resampler();

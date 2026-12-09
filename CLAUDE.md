@@ -72,7 +72,9 @@ Cargo workspace at the repo root (edition 2024):
   the writer key's `localbeat-remove` into the Mac's `/srv/music/Removed`,
   then this computer's to the Recycle Bin, `trash` crate)
 - `player/` (`localbeat-player`): playback engine, no UI (Symphonia → cpal,
-  gapless, exact seek)
+  gapless, exact seek); `visual.rs`: a lock-free tap on what the sound card
+  is given (`Player::scope`), the spectrum analyser (FFT, log bands) and a
+  song's loudness outline for the waveform seek bar
 - `cli/` (`localbeat`): `rip [--loop]`, `check`, `drives`, `toc`,
   `read-track`, `identify`, `offset`, `phone`, `enrich`,
   `fingerprint`, `superseded`, `repair`, `ctdb`, `library`, `play`, `notify`,
@@ -89,7 +91,10 @@ Cargo workspace at the repo root (edition 2024):
   `server_status.rs`: the server's fastfetch, disks, library sizes, via
   `Subsonic::server_status`, LocalBeatServer's `getServerStatus`). Rip/Server/Review/Repairs
   and the rip watcher only on an admin computer (`Prefs::role`,
-  docs/joining.md); MPRIS (`media_keys.rs`); design system "Listening Room" in
+  docs/joining.md); MPRIS (`media_keys.rs`); visualisations (`visualizer.rs`:
+  spectrum strip in the player bar, Now Playing's Visualizer tab with
+  Spectrum / Scope, waveform seek bars, outlines decoded on a background
+  thread per song); design system "Listening Room" in
   `theme.rs` (shared with the phone app; replaced "Prism" on 2026-12-08)
 - `tools/`: `install-linux.sh`, `install-windows.ps1`, `cmake-libdir-lib` (Fedora build fix),
   `import-tunnel.py NAME` (a laptop's WireGuard tunnel to the server +
@@ -131,7 +136,8 @@ Cargo workspace at the repo root (edition 2024):
   - Console programs are started with `localbeat_platform::command` (no
     console window flashing up from the GUI)
 - Screenshots / layout work without a disc: `LOCALBEAT_DEMO=1` (also `phone`,
-  `review`, `sr2`, `choice`, `alert`, `repairs`, `playlists`, `playlist`)
+  `review`, `sr2`, `choice`, `alert`, `repairs`, `playlists`, `playlist`,
+  `now`, `now-details`, `now-viz`)
 - Build quirks:
   - Fedora: `.cargo/config.toml` points `CMAKE_x86_64_unknown_linux_gnu` at
     `tools/cmake-libdir-lib` (adds `-DCMAKE_INSTALL_LIBDIR=lib` and turns off
