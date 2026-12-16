@@ -65,6 +65,7 @@ pub fn spawn(player: Arc<Player>, library: SharedLibrary, cache_dir: PathBuf, ct
         .name("media-keys".into())
         .spawn(move || {
             let mut shown: Option<PathBuf> = None;
+            let mut shown_live: Option<(String, String)> = None;
             let mut state = State::Stopped;
             let mut sent_at = Instant::now();
             let mut index: (usize, HashMap<PathBuf, usize>) = (0, HashMap::new());
@@ -92,7 +93,28 @@ pub fn spawn(player: Arc<Player>, library: SharedLibrary, cache_dir: PathBuf, ct
                     }
                 }
                 let s = player.status();
-                if s.path != shown {
+                if let Some((title, sub)) = &s.live {
+                    if s.live != shown_live {
+                        shown_live = s.live.clone();
+                        shown = None;
+                        let _ = controls.set_metadata(MediaMetadata {
+                            title: Some(title),
+                            artist: Some(sub),
+                            album: Some("LocalBeat Background"),
+                            cover_url: None,
+                            duration: None,
+                        });
+                        state = State::Stopped;
+                        sent_at = Instant::now() - Duration::from_secs(60);
+                    }
+                } else {
+                    if shown_live.take().is_some() {
+                        shown = None;
+                        let _ = controls.set_metadata(MediaMetadata::default());
+                        state = State::Stopped;
+                        sent_at = Instant::now() - Duration::from_secs(60);
+                    }
+                    if s.path != shown {
                     let lib = library.lock().unwrap().clone();
                     // Wait for the library to know the song (right after start).
                     let song = match (&lib, &s.path) {
@@ -136,6 +158,7 @@ pub fn spawn(player: Arc<Player>, library: SharedLibrary, cache_dir: PathBuf, ct
                             sent_at = Instant::now() - Duration::from_secs(60);
                         }
                     }
+                }
                 }
                 if s.state != state || sent_at.elapsed() > Duration::from_secs(5) {
                     state = s.state;

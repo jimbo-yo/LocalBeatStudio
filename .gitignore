@@ -2,6 +2,7 @@
 # Rip output and logs never belong here
 *.flac
 *.opus
+*.sf2
 *.log
 *.toc
 *.cue

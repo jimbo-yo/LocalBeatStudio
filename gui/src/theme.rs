@@ -342,6 +342,7 @@ pub enum Icon {
     Forward,
     Server,
     Gear,
+    Ambient,
 }
 
 /// Draws `icon` centred in `rect`, in `color`.
@@ -562,6 +563,12 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 painter.line_segment([c + d * 0.55 * s, c + d * 0.85 * s], Stroke::new(w * 1.6, color));
             }
         }
+        Icon::Ambient => {
+            // Three vertical soundwave bars of varied height.
+            for (dx, h) in [(-0.48, 0.52), (0.0, 0.85), (0.48, 0.65)] {
+                painter.line_segment([c + vec2(dx * s, -h * s), c + vec2(dx * s, h * s)], Stroke::new(w * 1.35, color));
+            }
+        }
     }
 }
 
@@ -690,6 +697,89 @@ pub fn button(ui: &mut Ui, icon: Option<Icon>, text: &str, kind: Kind) -> Respon
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+/// A wrapping-safe pill button with an integrated trailing remove (`×`) hit region.
+/// Returns `(select_response, remove_clicked)`.
+pub fn removable_pill(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    text: &str,
+    active: bool,
+    tooltip: Option<&str>,
+    remove_tooltip: &str,
+) -> (Response, bool) {
+    let p = pal(ui);
+    let max_pill_w = (ui.max_rect().width() - 4.0).clamp(120.0, 340.0);
+    let pad_left = 14.0;
+    let remove_zone = 28.0;
+    let text_max_w = (max_pill_w - pad_left - remove_zone).max(40.0);
+    let fg = if active { ON_BRASS } else { p.text };
+
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat::simple(medium(14.0), fg),
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: text_max_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.painter().layout_job(job);
+    let width = (pad_left + galley.size().x + remove_zone).min(max_pill_w);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+
+    let id = ui.make_persistent_id(id_salt);
+    let select_rect = Rect::from_min_max(rect.min, pos2(rect.right() - remove_zone, rect.bottom()));
+    let remove_rect = Rect::from_center_size(pos2(rect.right() - 15.0, rect.center().y), Vec2::splat(22.0));
+    let mut select_resp = ui.interact(select_rect, id.with("sel"), Sense::click());
+    let mut remove_resp = ui.interact(remove_rect, id.with("rm"), Sense::click());
+
+    let painter = ui.painter();
+    if active {
+        brass_rect(painter, rect, 16.0, if select_resp.hovered() { 1.0 } else { 0.9 });
+    } else {
+        let hovered = select_resp.hovered() || remove_resp.hovered();
+        painter.rect_filled(rect, 16.0, if select_resp.hovered() { p.card_hover } else { p.card });
+        painter.rect_stroke(
+            rect,
+            16.0,
+            Stroke::new(1.0, if hovered { with_alpha(ACCENT, 0.7) } else { p.line }),
+            StrokeKind::Inside,
+        );
+    }
+
+    let text_y = rect.center().y - galley.size().y / 2.0;
+    painter.galley(pos2(rect.left() + pad_left, text_y), galley, fg);
+
+    let rm_hover = remove_resp.hovered();
+    if rm_hover {
+        painter.circle_filled(
+            remove_rect.center(),
+            10.0,
+            if active { with_alpha(ON_BRASS, 0.18) } else { with_alpha(ERR, 0.2) },
+        );
+    }
+    let rm_color = if rm_hover {
+        if active { ON_BRASS } else { ERR }
+    } else if active {
+        with_alpha(ON_BRASS, 0.72)
+    } else {
+        p.dim
+    };
+    paint_icon(painter, remove_rect.shrink(6.0), Icon::Cross, rm_color);
+
+    if select_resp.hovered() || rm_hover {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if let Some(tip) = tooltip {
+        select_resp = select_resp.on_hover_text(tip);
+    }
+    if !remove_tooltip.is_empty() {
+        remove_resp = remove_resp.on_hover_text(remove_tooltip);
+    }
+    (select_resp, remove_resp.clicked())
 }
 
 /// A slim progress bar filled with brass, optional text to its right.

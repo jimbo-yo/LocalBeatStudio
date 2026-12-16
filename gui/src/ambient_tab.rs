@@ -1,0 +1,862 @@
+//! Background page: continuous vocal-free music generated locally in real time.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, RichText, Stroke};
+use localbeat_ambient::{
+    AmbientController, AmbientEngine, Genre, Instrument, InstrumentRoute, SAMPLE_RATE,
+    SoundFontCatalog, discover_soundfonts, import_soundfont, inspect_soundfont_file,
+    remove_soundfont,
+};
+use localbeat_core::config::{Prefs, Settings};
+use localbeat_player::{LiveSource, Player, State};
+
+use crate::theme::{self, Icon, Kind};
+
+fn format_preset_label(bank: i32, patch: i32, name: &str) -> String {
+    if bank == 0 {
+        format!("{patch:03}: {name}")
+    } else if bank == 128 {
+        format!("Kit {patch:03}: {name}")
+    } else {
+        format!("{bank}:{patch:03} {name}")
+    }
+}
+
+struct AmbientLiveSource {
+    ctrl: AmbientController,
+    engine: AmbientEngine,
+}
+
+impl LiveSource for AmbientLiveSource {
+    fn sample_rate(&self) -> u32 {
+        SAMPLE_RATE
+    }
+
+    fn render(&mut self, out: &mut [f32]) -> bool {
+        self.engine.render_stereo(out);
+        true
+    }
+
+    fn label(&self) -> String {
+        format!("Background · {}", self.ctrl.genre().label())
+    }
+
+    fn subtitle(&self) -> String {
+        let st = self.ctrl.status();
+        format!("{} · {} · {:.0} BPM", st.intensity_label, st.key_name, st.bpm)
+    }
+}
+
+fn sf_label(path: &Path) -> String {
+    path.file_stem()
+        .or_else(|| path.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "SoundFont".into())
+}
+
+pub struct AmbientTab {
+    controller: AmbientController,
+    genre: Genre,
+    intensity: f32,
+    use_soundfont: bool,
+    error: Option<String>,
+    notice: Option<String>,
+    auto_checked: bool,
+    discovered: Vec<PathBuf>,
+    catalogs: BTreeMap<PathBuf, SoundFontCatalog>,
+    active_sf_path: Option<PathBuf>,
+    instrument_paths: [Option<PathBuf>; Instrument::COUNT],
+    pending_remove: Option<PathBuf>,
+    last_scan: Option<Instant>,
+    pub open_visualizer: bool,
+}
+
+impl AmbientTab {
+    pub fn new() -> Self {
+        let genre = Genre::Classical;
+        let intensity = 0.40;
+        AmbientTab {
+            controller: AmbientController::new(genre, intensity),
+            genre,
+            intensity,
+            use_soundfont: true,
+            error: None,
+            notice: None,
+            auto_checked: false,
+            discovered: Vec::new(),
+            catalogs: BTreeMap::new(),
+            active_sf_path: None,
+            instrument_paths: std::array::from_fn(|_| None),
+            pending_remove: None,
+            last_scan: None,
+            open_visualizer: false,
+        }
+    }
+
+    fn refresh_discovered(&mut self, settings: &Settings) {
+        let mut found = discover_soundfonts(&settings.cache_dir);
+        if settings.config_dir != settings.cache_dir {
+            for p in discover_soundfonts(&settings.config_dir) {
+                if !found.contains(&p) {
+                    found.push(p);
+                }
+            }
+        }
+        found.sort_by_key(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default()
+        });
+        self.catalogs.retain(|p, _| found.contains(p));
+        for p in &found {
+            if !self.catalogs.contains_key(p)
+                && let Ok(cat) = inspect_soundfont_file(p)
+            {
+                self.catalogs.insert(p.clone(), cat);
+            }
+        }
+        self.discovered = found;
+        if let Some(ref pending) = self.pending_remove
+            && !self.discovered.contains(pending)
+        {
+            self.pending_remove = None;
+        }
+        self.last_scan = Some(Instant::now());
+    }
+
+    fn ensure_gm_fallback_preloaded(&self) {
+        let active_is_gm = self
+            .active_sf_path
+            .as_ref()
+            .and_then(|p| self.catalogs.get(p))
+            .is_some_and(|c| c.is_gm);
+        if !active_is_gm
+            && let Some(gm_path) = self.discovered.iter().find(|p| self.catalogs.get(*p).is_some_and(|c| c.is_gm))
+        {
+            let _ = self.controller.preload_soundfont(gm_path);
+        }
+    }
+
+    fn ensure_soundfont_checked(&mut self, settings: &Settings, prefs: &Prefs) {
+        if !self.auto_checked {
+            self.auto_checked = true;
+            self.refresh_discovered(settings);
+            if let Some(path) = &prefs.ambient_soundfont {
+                match self.controller.load_soundfont(path) {
+                    Ok(_) => self.active_sf_path = Some(path.clone()),
+                    Err(e) => self.error = Some(format!("SoundFont couldn't be loaded: {e:#}")),
+                }
+            } else if let Some(first) = self
+                .discovered
+                .iter()
+                .find(|p| self.catalogs.get(*p).is_some_and(|c| c.is_gm))
+                .or_else(|| self.discovered.first())
+                .cloned()
+                && self.controller.load_soundfont(&first).is_ok()
+            {
+                self.active_sf_path = Some(first);
+            }
+            self.ensure_gm_fallback_preloaded();
+            for (k, val) in &prefs.ambient_instruments {
+                let Some(inst) = Instrument::from_key(k) else { continue };
+                if val == "builtin" {
+                    self.controller.set_instrument_route(inst, InstrumentRoute::Builtin);
+                } else {
+                    let p = PathBuf::from(val);
+                    if let Ok(key) = self.controller.preload_soundfont(&p) {
+                        self.controller.set_instrument_route(inst, InstrumentRoute::SoundFont(key));
+                        self.instrument_paths[inst as usize] = Some(p);
+                    }
+                }
+            }
+            for (k, &[bank, patch]) in &prefs.ambient_presets {
+                if let Some(inst) = Instrument::from_key(k) {
+                    self.controller.set_instrument_preset(inst, Some((bank, patch)));
+                }
+            }
+        } else if self.last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
+            self.refresh_discovered(settings);
+        }
+    }
+
+    fn start_stream(&self, player: &Arc<Player>) {
+        let engine = self.controller.engine();
+        player.play_live(Box::new(AmbientLiveSource {
+            ctrl: self.controller.clone(),
+            engine,
+        }));
+    }
+
+    fn clear_default_routed_presets(&self, prefs: &mut Prefs) {
+        for inst in Instrument::ALL {
+            if self.controller.instrument_route(inst) == InstrumentRoute::Default {
+                self.controller.set_instrument_preset(inst, None);
+                prefs.ambient_presets.remove(inst.key());
+            }
+        }
+    }
+
+    fn load_sf2(&mut self, path: &Path, settings: &Settings, prefs: &mut Prefs) {
+        match self.controller.load_soundfont(path) {
+            Ok(_) => {
+                self.error = None;
+                self.use_soundfont = true;
+                self.active_sf_path = Some(path.to_path_buf());
+                self.controller.set_use_soundfont(true);
+                self.clear_default_routed_presets(prefs);
+                prefs.ambient_soundfont = Some(path.to_path_buf());
+                if let Err(e) = prefs.save(settings) {
+                    self.error = Some(format!("Loaded SoundFont, but couldn't save preference: {e:#}"));
+                }
+            }
+            Err(e) => {
+                self.error = Some(format!("Couldn't load SoundFont: {e:#}"));
+            }
+        }
+    }
+
+    fn remove_sf2(&mut self, path: &Path, settings: &Settings, prefs: &mut Prefs) {
+        let key = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        if let Some(k) = &key {
+            self.controller.unload_soundfont(k);
+        }
+        if let Err(e) = remove_soundfont(path, &[&settings.cache_dir, &settings.config_dir]) {
+            self.error = Some(format!("Couldn't remove SoundFont: {e:#}"));
+            self.pending_remove = None;
+            self.refresh_discovered(settings);
+            return;
+        }
+        for inst in Instrument::ALL {
+            let idx = inst as usize;
+            if self.instrument_paths[idx].as_deref() == Some(path)
+                || prefs
+                    .ambient_instruments
+                    .get(inst.key())
+                    .is_some_and(|v| Path::new(v) == path)
+            {
+                self.instrument_paths[idx] = None;
+                self.controller.set_instrument_route(inst, InstrumentRoute::Default);
+                self.controller.set_instrument_preset(inst, None);
+                prefs.ambient_instruments.remove(inst.key());
+                prefs.ambient_presets.remove(inst.key());
+            }
+        }
+        let was_active = self.active_sf_path.as_deref() == Some(path);
+        if was_active {
+            self.active_sf_path = None;
+            self.clear_default_routed_presets(prefs);
+            prefs.ambient_soundfont = None;
+        }
+        self.pending_remove = None;
+        self.error = None;
+        self.refresh_discovered(settings);
+        if was_active {
+            let fallback = self
+                .discovered
+                .iter()
+                .find(|p| self.catalogs.get(*p).is_some_and(|c| c.is_gm))
+                .or_else(|| self.discovered.first())
+                .cloned();
+            if let Some(fb) = fallback {
+                self.load_sf2(&fb, settings, prefs);
+                self.ensure_gm_fallback_preloaded();
+            } else {
+                self.controller.set_default_soundfont(None);
+                let _ = prefs.save(settings);
+            }
+        } else {
+            let _ = prefs.save(settings);
+        }
+        self.notice = Some(format!("Removed {}", sf_label(path)));
+    }
+
+    /// Validates and copies `.sf2` files into Studio's soundfonts folder, preloading them
+    /// and automatically routing specialized/solo SoundFonts to their detected instruments.
+    pub fn import_paths(&mut self, paths: Vec<PathBuf>, settings: &Settings, prefs: &mut Prefs) -> Vec<String> {
+        let mut logs = Vec::new();
+        let mut errors = Vec::new();
+        let mut imported = Vec::new();
+        for src in paths {
+            match import_soundfont(&src, &settings.cache_dir) {
+                Ok(dest) => {
+                    if let Err(e) = self.controller.preload_soundfont(&dest) {
+                        errors.push(format!("{}: {e:#}", src.display()));
+                    } else {
+                        logs.push(format!("SoundFont imported: {}", dest.display()));
+                        imported.push(dest);
+                    }
+                }
+                Err(e) => errors.push(format!("{}: {e:#}", src.display())),
+            }
+        }
+        self.refresh_discovered(settings);
+        self.ensure_gm_fallback_preloaded();
+
+        let mut notices = Vec::new();
+        for dest in &imported {
+            let label = sf_label(dest);
+            let cat = self.catalogs.get(dest).cloned();
+            let has_gm_available = self
+                .active_sf_path
+                .as_ref()
+                .and_then(|p| self.catalogs.get(p))
+                .is_some_and(|c| c.is_gm)
+                || self.discovered.iter().any(|p| p != dest && self.catalogs.get(p).is_some_and(|c| c.is_gm));
+
+            if let Some(cat) = cat {
+                let matched_insts: Vec<Instrument> = Instrument::ALL
+                    .into_iter()
+                    .filter(|&inst| cat.matched_for(inst).is_some())
+                    .collect();
+                if !cat.is_gm && !matched_insts.is_empty() && (self.active_sf_path.is_some() || has_gm_available) {
+                    if self.active_sf_path.is_none()
+                        && let Some(gm_path) = self.discovered.iter().find(|p| self.catalogs.get(*p).is_some_and(|c| c.is_gm)).cloned()
+                    {
+                        self.load_sf2(&gm_path, settings, prefs);
+                    }
+                    for &inst in &matched_insts {
+                        self.set_route(inst, Some(dest), false, settings, prefs);
+                    }
+                    let mut routed: Vec<&str> = Vec::new();
+                    for inst in &matched_insts {
+                        if !routed.contains(&inst.label()) {
+                            routed.push(inst.label());
+                        }
+                    }
+                    notices.push(format!("Imported {label} ({}) · auto-routed to {}", cat.short_tag(), routed.join(", ")));
+                    continue;
+                }
+                if self.active_sf_path.is_none() || (imported.len() == 1 && cat.is_gm) {
+                    self.load_sf2(dest, settings, prefs);
+                }
+                notices.push(format!("Imported {label} ({})", cat.short_tag()));
+            } else {
+                if self.active_sf_path.is_none() || imported.len() == 1 {
+                    self.load_sf2(dest, settings, prefs);
+                }
+                notices.push(format!("Imported {label}"));
+            }
+        }
+        if !notices.is_empty() {
+            self.notice = Some(notices.join(" · "));
+        }
+        if !errors.is_empty() {
+            self.error = Some(format!("Couldn't import SoundFont: {}", errors.join("; ")));
+        }
+        logs
+    }
+
+    fn set_route(&mut self, inst: Instrument, choice: Option<&Path>, builtin: bool, settings: &Settings, prefs: &mut Prefs) {
+        let idx = inst as usize;
+        let prev_route = self.controller.instrument_route(inst);
+        if builtin {
+            self.controller.set_instrument_route(inst, InstrumentRoute::Builtin);
+            self.instrument_paths[idx] = None;
+            prefs.ambient_instruments.insert(inst.key().into(), "builtin".into());
+        } else if let Some(path) = choice {
+            match self.controller.preload_soundfont(path) {
+                Ok(key) => {
+                    self.error = None;
+                    self.controller.set_instrument_route(inst, InstrumentRoute::SoundFont(key));
+                    self.instrument_paths[idx] = Some(path.to_path_buf());
+                    prefs.ambient_instruments.insert(inst.key().into(), path.display().to_string());
+                }
+                Err(e) => {
+                    self.error = Some(format!("Couldn't load SoundFont: {e:#}"));
+                    return;
+                }
+            }
+        } else {
+            self.controller.set_instrument_route(inst, InstrumentRoute::Default);
+            self.instrument_paths[idx] = None;
+            prefs.ambient_instruments.remove(inst.key());
+        }
+        if self.controller.instrument_route(inst) != prev_route {
+            self.controller.set_instrument_preset(inst, None);
+            prefs.ambient_presets.remove(inst.key());
+        }
+        if let Err(e) = prefs.save(settings) {
+            self.error = Some(format!("Couldn't save SoundFont mix: {e:#}"));
+        }
+    }
+
+    fn set_preset(&mut self, inst: Instrument, choice: Option<(i32, i32)>, settings: &Settings, prefs: &mut Prefs) {
+        self.controller.set_instrument_preset(inst, choice);
+        match choice {
+            Some((bank, patch)) => {
+                prefs.ambient_presets.insert(inst.key().into(), [bank, patch]);
+            }
+            None => {
+                prefs.ambient_presets.remove(inst.key());
+            }
+        }
+        if let Err(e) = prefs.save(settings) {
+            self.error = Some(format!("Couldn't save preset selection: {e:#}"));
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, settings: &Settings, prefs: &mut Prefs, player: &Arc<Player>) {
+        self.ensure_soundfont_checked(settings, prefs);
+        let p = theme::pal(ui);
+        let ps = player.status();
+        let is_live = ps.live.is_some();
+        let live_playing = is_live && ps.state == State::Playing;
+        let status = self.controller.status();
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(860.0);
+
+            if let Some(err) = self.error.clone() {
+                theme::card(ui).stroke(Stroke::new(1.0, theme::ERR)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&err).color(theme::ERR));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::button(ui, None, "Dismiss", Kind::Secondary).clicked() {
+                                self.error = None;
+                            }
+                        });
+                    });
+                });
+                ui.add_space(10.0);
+            }
+            if let Some(note) = self.notice.clone() {
+                theme::card(ui).stroke(Stroke::new(1.0, theme::SAGE)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&note).color(p.text));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::button(ui, None, "Dismiss", Kind::Secondary).clicked() {
+                                self.notice = None;
+                            }
+                        });
+                    });
+                });
+                ui.add_space(10.0);
+            }
+
+            // 1. Transport & Live Status
+            theme::card(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let play_label = if live_playing {
+                        "Pause"
+                    } else if is_live && ps.state == State::Paused {
+                        "Resume"
+                    } else {
+                        "Play stream"
+                    };
+                    let play_icon = if live_playing { Icon::Pause } else { Icon::Play };
+                    if theme::button(ui, Some(play_icon), play_label, Kind::Primary).clicked() {
+                        if is_live {
+                            player.toggle();
+                        } else {
+                            self.start_stream(player);
+                        }
+                    }
+                    if is_live && theme::button(ui, Some(Icon::Stop), "Stop", Kind::Secondary).clicked() {
+                        player.stop();
+                    }
+                    if theme::button(ui, Some(Icon::Refresh), "New variation", Kind::Secondary)
+                        .on_hover_text("Crossfade into a fresh key, progression and motif")
+                        .clicked()
+                    {
+                        self.controller.next_variation();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::button(ui, Some(Icon::Explore), "Visualizer", Kind::Secondary)
+                            .on_hover_text("Open the Listening Room visualizer for the live stream")
+                            .clicked()
+                        {
+                            if !is_live {
+                                self.start_stream(player);
+                            }
+                            self.open_visualizer = true;
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    if live_playing {
+                        theme::badge(ui, "Live", theme::OK);
+                    } else if is_live {
+                        theme::badge(ui, "Paused", theme::WARN);
+                    } else {
+                        theme::badge(ui, "Ready", p.dim);
+                    }
+                    theme::badge(ui, &status.key_name, theme::ACCENT);
+                    theme::badge(ui, &format!("{:.0} BPM", status.bpm), p.dim);
+                    theme::badge(ui, status.section, p.dim);
+                    theme::badge(ui, &status.sound_engine, theme::SAGE);
+                });
+            });
+
+            ui.add_space(14.0);
+            theme::section_label(ui, "Genre");
+            ui.add_space(6.0);
+
+            // 2. Genre Selector Cards (2x2 grid for Classical, Jazz, Rock, Electronic)
+            let gap = 12.0;
+            let avail = ui.available_width();
+            let per_row = 2;
+            let card_w = ((avail - gap * (per_row - 1) as f32) / per_row as f32).max(200.0);
+            for row in Genre::ALL.chunks(per_row) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for &g in row {
+                        let selected = self.genre == g;
+                        let fill = if selected { p.card_hover } else { p.card };
+                        let stroke = Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { theme::ACCENT } else { p.line });
+                        let resp = egui::Frame::new()
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(12.0)
+                            .inner_margin(egui::Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_width(card_w - 28.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(g.label()).font(theme::bold(17.0)).color(p.text));
+                                    if selected {
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            theme::badge(ui, "Selected", theme::ACCENT);
+                                        });
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(g.description()).color(p.dim));
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() && self.genre != g {
+                            self.genre = g;
+                            self.controller.set_genre(g);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            }
+
+            ui.add_space(14.0);
+            theme::section_label(ui, "Intensity");
+            ui.add_space(6.0);
+
+            // 3. Intensity Slider & Quick Presets
+            theme::card(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(status.intensity_label).font(theme::bold(16.0)).color(p.text));
+                    ui.label(RichText::new(format!("({:.0}%)", self.intensity * 100.0)).color(p.dim));
+                });
+                ui.add_space(6.0);
+                let mut val = self.intensity;
+                let slider = egui::Slider::new(&mut val, 0.0..=1.0).show_value(false);
+                if ui.add_sized([ui.available_width().min(520.0), 24.0], slider).changed() {
+                    self.intensity = val;
+                    self.controller.set_intensity(val);
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (name, preset) in [("Ambient", 0.15), ("Calm", 0.35), ("Steady", 0.55), ("Driving", 0.75), ("Energized", 0.92)] {
+                        let active = (self.intensity - preset).abs() < 0.04;
+                        let kind = if active { Kind::Primary } else { Kind::Secondary };
+                        if theme::button(ui, None, name, kind).clicked() {
+                            self.intensity = preset;
+                            self.controller.set_intensity(preset);
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(RichText::new(self.genre.intensity_hint(self.intensity)).color(p.dim));
+            });
+
+            ui.add_space(14.0);
+            theme::section_label(ui, &format!("SoundFonts & instrument mix ({})", self.genre.label()));
+            ui.add_space(6.0);
+
+            // 4. Multi-SoundFont Importer, Default Switcher, and Per-Instrument Mixer
+            theme::card(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("Active: {}", status.sound_engine)).font(theme::medium(14.5)).color(p.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::button(ui, Some(Icon::Refresh), "Rescan", Kind::Secondary)
+                            .on_hover_text("Scan soundfonts folders for newly added .sf2 files")
+                            .clicked()
+                        {
+                            self.refresh_discovered(settings);
+                        }
+                        let import_kind = if self.discovered.is_empty() { Kind::Primary } else { Kind::Secondary };
+                        if theme::button(ui, Some(Icon::Plus), "Import .sf2…", import_kind)
+                            .on_hover_text("Copy one or more .sf2 files into Studio's soundfonts library")
+                            .clicked()
+                            && let Some(paths) = rfd::FileDialog::new()
+                                .set_title("Import SoundFont files (.sf2)")
+                                .add_filter("SoundFont", &["sf2"])
+                                .pick_files()
+                        {
+                            let _ = self.import_paths(paths, settings, prefs);
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.label(RichText::new("Default sound").small().color(p.dim));
+                ui.add_space(4.0);
+                let paths = self.discovered.clone();
+                ui.horizontal_wrapped(|ui| {
+                    let builtin_active = !self.use_soundfont || self.active_sf_path.is_none();
+                    if theme::button(ui, None, "Built-in Synth", if builtin_active { Kind::Primary } else { Kind::Secondary }).clicked() && !builtin_active {
+                        self.active_sf_path = None;
+                        self.controller.set_default_soundfont(None);
+                        self.clear_default_routed_presets(prefs);
+                        prefs.ambient_soundfont = None;
+                        let _ = prefs.save(settings);
+                    }
+                    for path in &paths {
+                        let name = sf_label(path);
+                        let (label, tip) = match self.catalogs.get(path) {
+                            Some(c) => (format!("{name} · {}", c.short_tag()), format!("{name}\n{}", c.summary())),
+                            None => (name.clone(), name.clone()),
+                        };
+                        let is_active = self.use_soundfont && self.active_sf_path.as_ref() == Some(path);
+                        let (btn, remove_clicked) = theme::removable_pill(
+                            ui,
+                            ("sf-pill", path),
+                            &label,
+                            is_active,
+                            Some(&tip),
+                            &format!("Remove {name} from Studio's library"),
+                        );
+                        if btn.clicked() && !is_active {
+                            self.load_sf2(path, settings, prefs);
+                            self.ensure_gm_fallback_preloaded();
+                        }
+                        btn.context_menu(|ui| {
+                            if ui.button("Remove from library…").clicked() {
+                                self.pending_remove = Some(path.clone());
+                                ui.close();
+                            }
+                        });
+                        if remove_clicked {
+                            self.pending_remove = Some(path.clone());
+                        }
+                    }
+                });
+                if let Some(target) = self.pending_remove.clone() {
+                    ui.add_space(8.0);
+                    let size_str = std::fs::metadata(&target)
+                        .ok()
+                        .map(|m| format!(" ({:.1} MB)", m.len() as f64 / (1024.0 * 1024.0)))
+                        .unwrap_or_default();
+                    theme::card(ui)
+                        .stroke(Stroke::new(1.0, theme::ERR))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Remove {}{size_str} from Studio's soundfonts folder?",
+                                        sf_label(&target)
+                                    ))
+                                    .color(p.text),
+                                );
+                                if theme::button(ui, None, "Cancel", Kind::Secondary).clicked() {
+                                    self.pending_remove = None;
+                                }
+                                if theme::button(ui, Some(Icon::Cross), "Remove", Kind::Danger).clicked() {
+                                    self.remove_sf2(&target, settings, prefs);
+                                }
+                            });
+                        });
+                }
+
+                let genre_insts = self.genre.instruments();
+                if genre_insts.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Electronic uses pure-Rust DSP synthesis — SoundFonts apply to Classical, Jazz & Rock.")
+                            .small()
+                            .color(p.dim),
+                    );
+                } else if !paths.is_empty() {
+                    ui.add_space(10.0);
+                    let any_override = genre_insts.iter().any(|&inst| {
+                        self.controller.instrument_route(inst) != InstrumentRoute::Default
+                            || self.controller.instrument_preset(inst).is_some()
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Mix instruments (layer multiple SoundFonts)").small().color(p.dim));
+                        if any_override {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if theme::button(ui, None, "Reset mix", Kind::Secondary).clicked() {
+                                    for &inst in genre_insts {
+                                        self.controller.set_instrument_route(inst, InstrumentRoute::Default);
+                                        self.controller.set_instrument_preset(inst, None);
+                                        self.instrument_paths[inst as usize] = None;
+                                        prefs.ambient_instruments.remove(inst.key());
+                                        prefs.ambient_presets.remove(inst.key());
+                                    }
+                                    let _ = prefs.save(settings);
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let default_gm = paths.iter().find(|p| self.catalogs.get(*p).is_some_and(|c| c.is_gm));
+                    egui::Grid::new("ambient-inst-mix").num_columns(3).spacing([14.0, 6.0]).show(ui, |ui| {
+                        ui.label(RichText::new("Instrument").small().color(p.dim));
+                        ui.label(RichText::new("SoundFont").small().color(p.dim));
+                        ui.label(RichText::new("Preset").small().color(p.dim));
+                        ui.end_row();
+                        for &inst in genre_insts {
+                            let route = self.controller.instrument_route(inst);
+                            let default_resolved_path = self.active_sf_path.as_ref().and_then(|ap| {
+                                match self.catalogs.get(ap) {
+                                    Some(c) if c.is_gm || c.matched_for(inst).is_some() => Some(ap),
+                                    Some(_) => default_gm,
+                                    None => Some(ap),
+                                }
+                            });
+                            let default_label = match default_resolved_path {
+                                Some(p) => format!("Default ({})", sf_label(p)),
+                                None => "Default (Built-in)".to_string(),
+                            };
+                            let (selected_text, active_preset_tip) = match &route {
+                                InstrumentRoute::Default => {
+                                    let tip = default_resolved_path
+                                        .and_then(|p| self.catalogs.get(p))
+                                        .and_then(|c| c.matched_for(inst))
+                                        .map(|pr| format!("Auto preset: {}", pr.name))
+                                        .unwrap_or_else(|| "Built-in pure-Rust DSP".into());
+                                    (default_label.clone(), tip)
+                                }
+                                InstrumentRoute::Builtin => ("Built-in Synth".to_string(), "Built-in pure-Rust DSP".into()),
+                                InstrumentRoute::SoundFont(k) => {
+                                    let p_opt = self.instrument_paths[inst as usize].as_deref();
+                                    let tip = p_opt
+                                        .and_then(|p| self.catalogs.get(p))
+                                        .and_then(|c| c.matched_for(inst))
+                                        .map(|pr| format!("Auto preset: {}", pr.name))
+                                        .unwrap_or_else(|| "Fallback preset (non-native match)".into());
+                                    let name = p_opt.map(sf_label).unwrap_or_else(|| k.clone());
+                                    (name, tip)
+                                }
+                            };
+                            ui.label(RichText::new(inst.label()).color(p.text));
+                            let mut native = Vec::new();
+                            let mut others = Vec::new();
+                            for path in &paths {
+                                if let Some(pr) = self.catalogs.get(path).and_then(|c| c.matched_for(inst)) {
+                                    native.push((path, pr.name.clone()));
+                                } else {
+                                    others.push(path);
+                                }
+                            }
+                            let cb = egui::ComboBox::from_id_salt(("ambient-route", inst.key()))
+                                .selected_text(selected_text)
+                                .width(195.0)
+                                .show_ui(ui, |ui| {
+                                    if ui.selectable_label(route == InstrumentRoute::Default, &default_label).clicked() {
+                                        self.set_route(inst, None, false, settings, prefs);
+                                    }
+                                    if ui.selectable_label(route == InstrumentRoute::Builtin, "Built-in Synth").clicked() {
+                                        self.set_route(inst, None, true, settings, prefs);
+                                    }
+                                    for (path, preset_name) in native {
+                                        let label = format!("{} — {}", sf_label(path), preset_name);
+                                        let is_this = self.instrument_paths[inst as usize].as_ref() == Some(path)
+                                            && matches!(route, InstrumentRoute::SoundFont(_));
+                                        if ui.selectable_label(is_this, label).clicked() {
+                                            self.set_route(inst, Some(path), false, settings, prefs);
+                                        }
+                                    }
+                                    for path in others {
+                                        let label = format!("{} (other)", sf_label(path));
+                                        let is_this = self.instrument_paths[inst as usize].as_ref() == Some(path)
+                                            && matches!(route, InstrumentRoute::SoundFont(_));
+                                        if ui.selectable_label(is_this, label).clicked() {
+                                            self.set_route(inst, Some(path), false, settings, prefs);
+                                        }
+                                    }
+                                });
+                            cb.response.on_hover_text(active_preset_tip);
+
+                            let effective_sf_path = if !self.use_soundfont {
+                                None
+                            } else {
+                                match self.controller.instrument_route(inst) {
+                                    InstrumentRoute::Builtin => None,
+                                    InstrumentRoute::SoundFont(_) => self.instrument_paths[inst as usize].as_ref(),
+                                    InstrumentRoute::Default => self.active_sf_path.as_ref().and_then(|ap| {
+                                        match self.catalogs.get(ap) {
+                                            Some(c) if c.is_gm || c.matched_for(inst).is_some() => Some(ap),
+                                            Some(_) => default_gm,
+                                            None => Some(ap),
+                                        }
+                                    }),
+                                }
+                            };
+                            let preset_data = effective_sf_path.and_then(|sp| self.catalogs.get(sp)).map(|cat| {
+                                let (ab, ap) = cat.default_preset_for(inst);
+                                let auto_name = cat
+                                    .presets
+                                    .iter()
+                                    .find(|pr| pr.bank == ab && pr.patch == ap)
+                                    .map(|pr| pr.name.as_str())
+                                    .unwrap_or("Auto");
+                                let auto_label = format!("Auto ({auto_name})");
+                                let items: Vec<(i32, i32, String)> = cat
+                                    .presets_for(inst)
+                                    .into_iter()
+                                    .map(|pr| (pr.bank, pr.patch, format_preset_label(pr.bank, pr.patch, &pr.name)))
+                                    .collect();
+                                (auto_label, items)
+                            });
+                            if let Some((auto_label, preset_items)) = preset_data {
+                                let current_override = self.controller.instrument_preset(inst);
+                                let preset_selected = match current_override {
+                                    Some((ob, op)) => preset_items
+                                        .iter()
+                                        .find(|(b, pa, _)| *b == ob && *pa == op)
+                                        .map(|(_, _, lbl)| lbl.clone())
+                                        .unwrap_or_else(|| format_preset_label(ob, op, "Custom")),
+                                    None => auto_label.clone(),
+                                };
+                                egui::ComboBox::from_id_salt(("ambient-preset", inst.key()))
+                                    .selected_text(preset_selected)
+                                    .width(235.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_label(current_override.is_none(), &auto_label).clicked() {
+                                            self.set_preset(inst, None, settings, prefs);
+                                        }
+                                        for &(bank, patch, ref label) in &preset_items {
+                                            let is_this = current_override == Some((bank, patch));
+                                            if ui.selectable_label(is_this, label).clicked() {
+                                                self.set_preset(inst, Some((bank, patch)), settings, prefs);
+                                            }
+                                        }
+                                    });
+                            } else {
+                                ui.label(RichText::new("Built-in Synth").small().color(p.faint));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Import one or more .sf2 files above — or drag & drop .sf2 files onto this window — to copy them into Studio's library.")
+                        .small()
+                        .color(p.faint),
+                );
+            });
+        });
+    }
+}

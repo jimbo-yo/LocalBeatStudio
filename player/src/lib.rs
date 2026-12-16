@@ -26,6 +26,20 @@ use engine::{Cmd, Common, Engine};
 use output::{Backend, CpalBackend};
 use render::Shared;
 
+/// A continuous real-time stereo PCM audio source (e.g., background music generator).
+pub trait LiveSource: Send + 'static {
+    fn sample_rate(&self) -> u32;
+    /// Fills `out` with interleaved stereo `f32` samples (`out.len()` is even).
+    /// Returns `false` when the stream has ended.
+    fn render(&mut self, out: &mut [f32]) -> bool;
+    /// Short title shown in the player bar and desktop media controls.
+    fn label(&self) -> String;
+    /// Optional live subtitle (e.g. `"Calm · D minor · 82 BPM"`).
+    fn subtitle(&self) -> String {
+        String::new()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum State {
     #[default]
@@ -61,6 +75,8 @@ pub struct Status {
     pub volume: f32,
     /// The last problem (a song that wouldn't play, no sound device).
     pub error: Option<String>,
+    /// Active continuous live stream metadata `(title, subtitle)`.
+    pub live: Option<(String, String)>,
 }
 
 pub struct Player {
@@ -102,6 +118,10 @@ impl Player {
     /// Replaces the queue and plays from `start`.
     pub fn load(&self, queue: Vec<PathBuf>, start: usize) {
         self.send(Cmd::Load(queue, start));
+    }
+    /// Starts playing a continuous live audio stream without disturbing the saved queue.
+    pub fn play_live(&self, source: Box<dyn LiveSource>) {
+        self.send(Cmd::PlayLive(source));
     }
     /// Sets the queue with song `index` at `at` seconds ready to play
     /// (paused, nothing opened): Play starts there. For restoring a session.
@@ -176,7 +196,20 @@ impl Player {
     pub fn status(&self) -> Status {
         let info = self.common.info.lock().unwrap().clone();
         let volume = f32::from_bits(self.shared.volume.load(Ordering::Relaxed));
-        let mut s = Status { state: info.state, queue_len: info.queue.len(), volume, error: info.error, ..Default::default() };
+        let mut s = Status {
+            state: info.state,
+            queue_len: info.queue.len(),
+            volume,
+            error: info.error,
+            live: info.live.clone(),
+            ..Default::default()
+        };
+        if info.live.is_some() {
+            if info.state != State::Stopped {
+                s.format = info.live_format;
+            }
+            return s;
+        }
         if info.state != State::Playing {
             s.index = info.stopped_index.filter(|&i| i < info.queue.len());
             s.position = info.resume_at;
@@ -441,5 +474,75 @@ mod tests {
         p.stop();
         let s = wait(&p, "stopped", |s| s.state == State::Stopped);
         assert_eq!(s.index, Some(0));
+    }
+
+    #[test]
+    fn plays_live_stream_and_preserves_queue() {
+        struct RampLive {
+            next: i32,
+        }
+        impl LiveSource for RampLive {
+            fn sample_rate(&self) -> u32 {
+                8000
+            }
+            fn render(&mut self, out: &mut [f32]) -> bool {
+                for frame in out.chunks_exact_mut(2) {
+                    let v = (self.next as f32) / 32768.0;
+                    frame[0] = v;
+                    frame[1] = v;
+                    self.next += 1;
+                }
+                true
+            }
+            fn label(&self) -> String {
+                "Background · Classical".into()
+            }
+            fn subtitle(&self) -> String {
+                "Calm · D minor · 80 BPM".into()
+            }
+        }
+
+        let a = tmp("live-q-a.wav");
+        let b = tmp("live-q-b.wav");
+        write_wav(&a, 8000, 2, 8000, |_| 111);
+        write_wav(&b, 8000, 2, 8000, |_| 222);
+
+        let fake = FakeBackend::default();
+        let p = Player::with_backend(Box::new(fake.clone()));
+        p.cue(vec![a.clone(), b.clone()], 1, 0.5);
+        wait(&p, "cued", |s| s.index == Some(1));
+
+        p.play_live(Box::new(RampLive { next: 1 }));
+        let s = wait(&p, "live playing", |s| s.state == State::Playing && s.live.is_some());
+        assert_eq!(s.live.as_ref().map(|x| x.0.as_str()), Some("Background · Classical"));
+        assert_eq!(s.index, None);
+        assert_eq!(s.duration, None);
+
+        let t = Instant::now();
+        while fake.played.lock().unwrap().len() < 200 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(left(&fake.played.lock().unwrap())[..4], [1, 2, 3, 4]);
+
+        p.pause();
+        let s = wait(&p, "live paused", |s| s.state == State::Paused);
+        assert!(s.live.is_some());
+        let opens_before_resume = fake.opened.lock().unwrap().len();
+        fake.played.lock().unwrap().clear();
+
+        p.play();
+        wait(&p, "live resumed", |s| s.state == State::Playing && s.live.is_some());
+        let t = Instant::now();
+        while fake.played.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(fake.opened.lock().unwrap().len(), opens_before_resume + 1);
+
+        p.stop();
+        let s = wait(&p, "live stopped", |s| s.state == State::Stopped);
+        assert_eq!(s.live, None);
+        assert_eq!(p.queue(), vec![a, b]);
+        assert_eq!(s.index, Some(1), "cued library index preserved");
+        assert!((s.position - 0.5).abs() < 1e-6, "cued library position preserved");
     }
 }

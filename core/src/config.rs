@@ -3,6 +3,7 @@
 //! Folder names match the shell scripts (`rip-cd` under the OS's config and
 //! cache folders), so on Linux the existing offsets file is used as is.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -98,6 +99,12 @@ pub struct Prefs {
     pub ai: AiPrefs,
     /// UI theme preference (System / Dark / Light).
     pub theme: ThemeMode,
+    /// Optional `.sf2` SoundFont path for Background music synthesis.
+    pub ambient_soundfont: Option<PathBuf>,
+    /// Per-instrument SoundFont overrides for Background Classical (`"piano"`, `"strings"`, `"cello"`, `"harp"` -> `"builtin"` or `.sf2` path).
+    pub ambient_instruments: BTreeMap<String, String>,
+    /// Per-instrument SoundFont preset overrides (`instrument_key -> [bank, patch]`).
+    pub ambient_presets: BTreeMap<String, [i32; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -330,6 +337,9 @@ impl Default for Prefs {
             folders: Folders::default(),
             ai: AiPrefs::default(),
             theme: ThemeMode::default(),
+            ambient_soundfont: None,
+            ambient_instruments: BTreeMap::new(),
+            ambient_presets: BTreeMap::new(),
         }
     }
 }
@@ -417,6 +427,37 @@ impl Prefs {
                 .and_then(|x| x.as_str())
                 .and_then(ThemeMode::parse)
                 .unwrap_or_default(),
+            ambient_soundfont: v
+                .get("ambient_soundfont")
+                .and_then(|x| x.as_str())
+                .filter(|x| !x.trim().is_empty())
+                .map(PathBuf::from),
+            ambient_instruments: v
+                .get("ambient_instruments")
+                .and_then(|x| x.as_object())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, val)| val.as_str().filter(|s| !s.trim().is_empty()).map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            ambient_presets: v
+                .get("ambient_presets")
+                .and_then(|x| x.as_object())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, val)| {
+                            let arr = val.as_array()?;
+                            if arr.len() != 2 {
+                                return None;
+                            }
+                            let bank = i32::try_from(arr[0].as_i64()?).ok()?;
+                            let patch = i32::try_from(arr[1].as_i64()?).ok()?;
+                            Some((k.clone(), [bank, patch]))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -448,6 +489,9 @@ impl Prefs {
         v["folders"] = serde_json::json!({"flac": path(&self.folders.flac), "misc": path(&self.folders.misc)});
         v["ai"] = serde_json::to_value(&self.ai)?;
         v["theme"] = self.theme.as_str().into();
+        v["ambient_soundfont"] = path(&self.ambient_soundfont).into();
+        v["ambient_instruments"] = serde_json::to_value(&self.ambient_instruments)?;
+        v["ambient_presets"] = serde_json::to_value(&self.ambient_presets)?;
         v["last_space"] = match &self.last_space {
             Some((total, free, music, date)) => serde_json::json!({"total": total, "free": free, "music": music, "date": date}),
             None => serde_json::Value::Null,
@@ -572,6 +616,15 @@ mod tests {
                 auto_apply_high_confidence: true,
             },
             theme: ThemeMode::Dark,
+            ambient_soundfont: Some(PathBuf::from("/soundfonts/FluidR3_GM.sf2")),
+            ambient_instruments: BTreeMap::from([
+                ("piano".into(), "/soundfonts/MV30.sf2".into()),
+                ("strings".into(), "builtin".into()),
+            ]),
+            ambient_presets: BTreeMap::from([
+                ("jazz_piano".into(), [0, 4]),
+                ("jazz_drums".into(), [128, 40]),
+            ]),
         };
         p.save(&s).unwrap();
         assert_eq!(Prefs::load(&s), p);
