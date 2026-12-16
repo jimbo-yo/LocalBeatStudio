@@ -7,12 +7,14 @@
 //! Login is the salted token (`t = md5(password + salt)`), so the secret
 //! itself never goes over the wire (the server accepts both).
 
+use std::collections::BTreeMap;
 use std::io::Read;
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::ServerPrefs;
@@ -210,6 +212,76 @@ impl Subsonic {
     /// One playlist with its songs (`entry`).
     pub fn playlist(&self, id: &str) -> Result<Value> {
         Ok(self.call("getPlaylist", &[("id", id)])?["playlist"].clone())
+    }
+
+    pub fn supports_soundfonts(&self) -> Result<bool> {
+        let v = self.call("getOpenSubsonicExtensions", &[])?;
+        Ok(v["openSubsonicExtensions"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|e| e["name"].as_str() == Some("localbeatSoundFonts"))))
+    }
+
+    pub fn soundfonts(&self) -> Result<ServerSoundFonts> {
+        let v = self.call("getSoundFonts", &[])?;
+        let obj = &v["soundFonts"];
+        let packs: Vec<ServerSoundFontPack> =
+            serde_json::from_value(obj["pack"].clone()).unwrap_or_default();
+        let mix: Option<ServerAmbientMix> = if obj["mix"].is_null() {
+            None
+        } else {
+            serde_json::from_value(obj["mix"].clone()).ok()
+        };
+        Ok(ServerSoundFonts { packs, mix })
+    }
+
+    pub fn download_soundfont(&self, name: &str) -> Result<impl Read + use<>> {
+        let resp = self
+            .request(transfer_agent(), "downloadSoundFont", &[("name", name)])
+            .call()
+            .with_context(|| format!("downloading SoundFont {name} from server"))?;
+        let json = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| c.contains("json"));
+        if json {
+            let v: Value = resp.into_body().read_json().context("reading server SoundFont reply")?;
+            parse(v)?;
+            bail!("the server sent no SoundFont file");
+        }
+        Ok(resp.into_body().into_reader())
+    }
+
+    pub fn upload_soundfont(&self, name: &str, path: &Path) -> Result<ServerSoundFontPack> {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("opening {} for upload", path.display()))?;
+        let url = format!("{}/rest/uploadSoundFont", self.base);
+        let salt = salt();
+        let mut resp = transfer_agent()
+            .post(&url)
+            .query("name", name)
+            .query("u", &self.user)
+            .query("t", token(&self.password, &salt))
+            .query("s", &salt)
+            .query("v", VERSION)
+            .query("c", CLIENT)
+            .query("f", "json")
+            .header("Content-Type", "application/octet-stream")
+            .send(ureq::SendBody::from_owned_reader(file))
+            .with_context(|| format!("uploading SoundFont {name} to {url}"))?;
+        let v: Value = resp.body_mut().read_json().context("reading SoundFont upload response")?;
+        let ok = parse(v)?;
+        serde_json::from_value(ok["pack"].clone()).context("parsing uploaded SoundFont pack info")
+    }
+
+    pub fn delete_soundfont(&self, name: &str) -> Result<()> {
+        self.call("deleteSoundFont", &[("name", name)]).map(|_| ())
+    }
+
+    pub fn save_ambient_mix(&self, mix: &ServerAmbientMix) -> Result<ServerAmbientMix> {
+        let json = serde_json::to_string(mix)?;
+        let ok = self.post("saveAmbientMix", &[("mix", json)])?;
+        serde_json::from_value(ok["mix"].clone()).context("parsing saved ambient mix")
     }
 
     /// A new playlist with these songs, in this order. Returns it.
@@ -532,6 +604,31 @@ pub struct PlaylistChange {
     pub shared_with: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ServerSoundFontPack {
+    pub name: String,
+    pub size: u64,
+    pub md5: String,
+    pub changed: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ServerAmbientMix {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_sound_font: Option<String>,
+    pub routes: BTreeMap<String, String>,
+    pub presets: BTreeMap<String, [i32; 2]>,
+    pub changed: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerSoundFonts {
+    pub packs: Vec<ServerSoundFontPack>,
+    pub mix: Option<ServerAmbientMix>,
+}
+
 /// For "is it there": a few seconds at most.
 fn quick_agent() -> &'static ureq::Agent {
     static A: OnceLock<ureq::Agent> = OnceLock::new();
@@ -648,5 +745,28 @@ mod tests {
         let q1 = shared_album_id("", "Guns N\u{2019} Roses", "Appetite  for Destruction");
         let q2 = shared_album_id("", "guns n' roses", "appetite for destruction");
         assert_eq!(q1, q2);
+    }
+
+    #[test]
+    fn soundfont_dtos_round_trip() {
+        let pack_json = json!({
+            "name": "WarmGrand.sf2",
+            "size": 123456,
+            "md5": "deadbeef",
+            "changed": 1700000000u64
+        });
+        let pack: ServerSoundFontPack = serde_json::from_value(pack_json).unwrap();
+        assert_eq!(pack.name, "WarmGrand.sf2");
+        assert_eq!(pack.size, 123456);
+
+        let mix = ServerAmbientMix {
+            default_sound_font: Some("WarmGrand.sf2".into()),
+            routes: BTreeMap::from([("strings".into(), "builtin".into())]),
+            presets: BTreeMap::from([("jazz_piano".into(), [0, 4])]),
+            changed: 42,
+        };
+        let encoded = serde_json::to_value(&mix).unwrap();
+        let decoded: ServerAmbientMix = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, mix);
     }
 }
