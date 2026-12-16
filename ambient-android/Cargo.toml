@@ -1,0 +1,17 @@
+[package]
+name = "localbeat-ambient-android"
+description = "Android JNI bridge (cdylib) for localbeat-ambient"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+name = "localbeat_ambient"
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+localbeat-ambient.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+jni = "0.21"

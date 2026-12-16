@@ -18,10 +18,11 @@ use crate::decode::{Format, Source};
 use crate::output::Backend;
 use crate::render::{Renderer, Shared};
 use crate::resample::Linear;
-use crate::{Repeat, State};
+use crate::{LiveSource, Repeat, State};
 
 pub enum Cmd {
     Load(Vec<PathBuf>, usize),
+    PlayLive(Box<dyn LiveSource>),
     /// Set the queue and the song/position to start from, without playing.
     Cue(Vec<PathBuf>, usize, f64),
     Append(Vec<PathBuf>),
@@ -73,6 +74,9 @@ pub struct Info {
     pub stopped_index: Option<usize>,
     /// Where in it Play starts (a cued position; 0 otherwise).
     pub resume_at: f64,
+    /// Active continuous live stream metadata `(title, subtitle)`.
+    pub live: Option<(String, String)>,
+    pub live_format: Option<Format>,
 }
 
 struct Out {
@@ -106,6 +110,9 @@ pub struct Engine {
     /// The next song needs another output rate: switch when the ring is empty.
     reopen_pending: Option<f64>,
     repeat: Repeat,
+    live: Option<Box<dyn LiveSource>>,
+    live_rate: u32,
+    last_live_sync: Instant,
 }
 
 impl Engine {
@@ -127,6 +134,9 @@ impl Engine {
             draining: false,
             reopen_pending: None,
             repeat: Repeat::Off,
+            live: None,
+            live_rate: 0,
+            last_live_sync: Instant::now(),
         }
     }
 
@@ -175,10 +185,17 @@ impl Engine {
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Load(queue, start) => {
+                self.live = None;
+                {
+                    let mut info = self.common.info.lock().unwrap();
+                    info.live = None;
+                    info.live_format = None;
+                    info.error = None;
+                }
                 self.queue = queue;
-                self.common.info.lock().unwrap().error = None;
                 self.play_from(start, 0.0);
             }
+            Cmd::PlayLive(source) => self.start_live(source),
             Cmd::Append(v) => {
                 let at = self.queue.len();
                 self.queue.extend(v);
@@ -211,8 +228,11 @@ impl Engine {
             Cmd::Jump(i) => self.play_from(i, 0.0),
             Cmd::Play => match self.state {
                 State::Stopped => {
+                    self.live = None;
                     let (i, at) = {
                         let mut info = self.common.info.lock().unwrap();
+                        info.live = None;
+                        info.live_format = None;
                         (info.stopped_index.unwrap_or(0), std::mem::take(&mut info.resume_at))
                     };
                     self.play_from(i, at);
@@ -231,6 +251,9 @@ impl Engine {
             },
             Cmd::Stop => self.stop(),
             Cmd::Next => {
+                if self.live.is_some() {
+                    return;
+                }
                 if let Some((i, _)) = self.here() {
                     if i + 1 < self.queue.len() {
                         self.play_from(i + 1, 0.0);
@@ -240,10 +263,16 @@ impl Engine {
                 }
             }
             Cmd::Prev => {
+                if self.live.is_some() {
+                    return;
+                }
                 if let Some((i, pos)) = self.here() {
                     let to = if pos > 3.0 || i == 0 { i } else { i - 1 };
                     self.play_from(to, 0.0);
                 }
+            }
+            Cmd::Seek(secs) if self.live.is_some() => {
+                let _ = secs;
             }
             Cmd::Seek(secs) if self.state != State::Playing => {
                 self.common.info.lock().unwrap().resume_at = secs.max(0.0);
@@ -285,6 +314,13 @@ impl Engine {
             if self.state != State::Playing {
                 return;
             }
+            if self.live.is_some() {
+                self.out = None;
+                self.flush();
+                self.shared.paused.store(false, Ordering::Relaxed);
+                self.state = State::Paused;
+                return;
+            }
             // Device first: closing it stops the callback (cpal waits for
             // it), so the clock read next is exactly where the sound
             // stopped; read before, a last callback would be heard twice.
@@ -301,6 +337,17 @@ impl Engine {
             info.stopped_index = at.map(|x| x.0);
             info.resume_at = at.map_or(0.0, |x| x.1);
         } else if self.state == State::Paused {
+            if self.live.is_some() {
+                let rate = self.live_rate;
+                if self.open_output(rate) {
+                    self.resampler = self.out.as_ref().and_then(|o| (rate != o.rate).then(|| Linear::new(rate, o.rate)));
+                    self.shared.paused.store(false, Ordering::Relaxed);
+                    self.state = State::Playing;
+                } else {
+                    self.stop();
+                }
+                return;
+            }
             let (i, at) = {
                 let mut info = self.common.info.lock().unwrap();
                 (info.stopped_index.unwrap_or(0), std::mem::take(&mut info.resume_at))
@@ -372,6 +419,12 @@ impl Engine {
 
     /// Starts song `i` at `at` seconds, dropping whatever is buffered.
     fn play_from(&mut self, i: usize, at: f64) {
+        self.live = None;
+        {
+            let mut info = self.common.info.lock().unwrap();
+            info.live = None;
+            info.live_format = None;
+        }
         if i >= self.queue.len() {
             self.stop();
             return;
@@ -382,6 +435,52 @@ impl Engine {
         self.shared.paused.store(false, Ordering::Relaxed);
         self.state = State::Playing;
         self.begin(i, at, false);
+    }
+
+    /// Starts playing a continuous live stream without erasing the saved library queue.
+    fn start_live(&mut self, source: Box<dyn LiveSource>) {
+        let saved = if self.live.is_none() && self.state == State::Playing {
+            self.current()
+        } else {
+            None
+        };
+        self.flush();
+        self.src = None;
+        self.draining = false;
+        self.reopen_pending = None;
+        if let Some((i, pos)) = saved {
+            let mut info = self.common.info.lock().unwrap();
+            info.stopped_index = Some(i);
+            info.resume_at = pos;
+        }
+        let rate = source.sample_rate().max(8000);
+        let meta = (source.label(), source.subtitle());
+        self.live = Some(source);
+        self.live_rate = rate;
+        self.last_live_sync = Instant::now();
+        self.shared.paused.store(false, Ordering::Relaxed);
+        let same_rate = self.out.as_ref().is_some_and(|o| o.requested == rate);
+        let ok = if same_rate { true } else { self.open_output(rate) };
+        if !ok {
+            self.live = None;
+            self.state = State::Stopped;
+            let mut info = self.common.info.lock().unwrap();
+            info.live = None;
+            info.live_format = None;
+            return;
+        }
+        self.resampler = self.out.as_ref().and_then(|o| (rate != o.rate).then(|| Linear::new(rate, o.rate)));
+        self.state = State::Playing;
+        let mut info = self.common.info.lock().unwrap();
+        info.error = None;
+        info.live = Some(meta);
+        info.live_format = Some(Format {
+            codec: "Synth".into(),
+            sample_rate: rate,
+            bits: Some(32),
+            channels: 2,
+            lossless: true,
+        });
     }
 
     /// Opens song `i` (or the next one that plays) for decoding. `gapless`:
@@ -431,9 +530,8 @@ impl Engine {
         }
     }
 
-    /// (Re)opens the output at the current song's rate.
-    fn reopen(&mut self, at: f64) {
-        let Some(rate) = self.src.as_ref().map(|s| s.info.sample_rate) else { return };
+    /// Opens the output at `rate` (dropping any previous output handle first).
+    fn open_output(&mut self, rate: u32) -> bool {
         self.out = None;
         let cap = (rate as usize * 2 * 3 / 4).max(8192);
         let (producer, consumer) = rtrb::RingBuffer::new(cap);
@@ -445,14 +543,24 @@ impl Engine {
                 self.shared.scope.rate.store(real, Ordering::Relaxed);
                 self.written = self.consumed();
                 self.out = Some(Out { _handle: handle, producer, rate: real, requested: rate });
-                self.set_resampler();
-                self.push_segment(at);
+                true
             }
             Err(e) => {
                 self.set_error(format!("{e:#}"));
-                self.src = None;
-                self.stop();
+                false
             }
+        }
+    }
+
+    /// (Re)opens the output at the current song's rate.
+    fn reopen(&mut self, at: f64) {
+        let Some(rate) = self.src.as_ref().map(|s| s.info.sample_rate) else { return };
+        if self.open_output(rate) {
+            self.set_resampler();
+            self.push_segment(at);
+        } else {
+            self.src = None;
+            self.stop();
         }
     }
 
@@ -492,17 +600,27 @@ impl Engine {
     }
 
     fn stop(&mut self) {
-        let at = self.current().map(|(i, _)| i).or_else(|| self.common.info.lock().unwrap().stopped_index);
+        let was_live = self.live.is_some();
+        let at = if was_live {
+            None
+        } else {
+            self.current().map(|(i, _)| i).or_else(|| self.common.info.lock().unwrap().stopped_index)
+        };
         self.flush();
         self.src = None;
+        self.live = None;
         self.out = None; // releases the sound device
         self.draining = false;
         self.reopen_pending = None;
         self.shared.paused.store(false, Ordering::Relaxed);
         self.state = State::Stopped;
         let mut info = self.common.info.lock().unwrap();
-        info.stopped_index = at;
-        info.resume_at = 0.0;
+        info.live = None;
+        info.live_format = None;
+        if !was_live {
+            info.stopped_index = at;
+            info.resume_at = 0.0;
+        }
         drop(info);
         self.publish();
     }
@@ -539,18 +657,31 @@ impl Engine {
             if out.producer.slots() < 8192 {
                 return;
             }
-            let Some(src) = &mut self.src else { return };
-            self.decoded.clear();
-            match src.next(&mut self.decoded) {
-                Ok(true) => match &mut self.resampler {
-                    Some(r) => r.process(&self.decoded, &mut self.pending),
-                    None => std::mem::swap(&mut self.pending, &mut self.decoded),
-                },
-                Ok(false) => self.after_song(),
-                Err(e) => {
-                    self.set_error(format!("{e:#}"));
-                    self.after_song();
+            if let Some(src) = &mut self.src {
+                self.decoded.clear();
+                match src.next(&mut self.decoded) {
+                    Ok(true) => match &mut self.resampler {
+                        Some(r) => r.process(&self.decoded, &mut self.pending),
+                        None => std::mem::swap(&mut self.pending, &mut self.decoded),
+                    },
+                    Ok(false) => self.after_song(),
+                    Err(e) => {
+                        self.set_error(format!("{e:#}"));
+                        self.after_song();
+                    }
                 }
+            } else if self.state == State::Playing && let Some(live) = &mut self.live {
+                self.decoded.resize(2048, 0.0);
+                if live.render(&mut self.decoded) {
+                    match &mut self.resampler {
+                        Some(r) => r.process(&self.decoded, &mut self.pending),
+                        None => std::mem::swap(&mut self.pending, &mut self.decoded),
+                    }
+                } else {
+                    self.stop();
+                }
+            } else {
+                return;
             }
         }
     }
@@ -572,6 +703,16 @@ impl Engine {
 
     fn tick(&mut self) {
         let c = self.consumed();
+        if let Some(live) = &self.live
+            && self.last_live_sync.elapsed() >= Duration::from_millis(250)
+        {
+            self.last_live_sync = Instant::now();
+            let meta = (live.label(), live.subtitle());
+            let mut info = self.common.info.lock().unwrap();
+            if info.live.as_ref() != Some(&meta) {
+                info.live = Some(meta);
+            }
+        }
         if self.draining && self.state != State::Stopped && c >= self.written {
             // Everything has been heard.
             self.common.info.lock().unwrap().stopped_index = Some(0);

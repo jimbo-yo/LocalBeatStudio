@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "platform", "engine", "cli", "gui", "player"]
+members = ["core", "platform", "engine", "cli", "gui", "player", "ambient", "ambient-android"]
 
 [workspace.package]
 edition = "2024"
@@ -11,6 +11,7 @@ license = "MIT"
 localbeat-core = { path = "core" }
 localbeat-platform = { path = "platform" }
 localbeat-engine = { path = "engine" }
+localbeat-ambient = { path = "ambient" }
 anyhow = "1"
 cdtoc = { version = "0.13", features = ["accuraterip", "musicbrainz"] }
 claxon = "0.4"

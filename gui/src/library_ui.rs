@@ -253,6 +253,8 @@ pub struct LibraryUi {
     ctx: Option<egui::Context>,
     /// The bottom bar asked for Now Playing: main.rs switches to the Library tab.
     pub show_library: bool,
+    /// The bottom bar asked for the Background tab: main.rs switches to Tab::Ambient.
+    pub show_ambient: bool,
 }
 
 impl LibraryUi {
@@ -331,6 +333,7 @@ impl LibraryUi {
             old_copy_checks: Vec::new(),
             ctx: None,
             show_library: false,
+            show_ambient: false,
         };
         me.rescan(ctx);
         me
@@ -672,11 +675,16 @@ impl LibraryUi {
     pub fn save_session(&mut self) {
         self.saved_at = std::time::Instant::now();
         let s = &self.last;
+        let (index, position) = if s.live.is_some() {
+            self.saved.as_ref().map_or((0, 0.0), |prev| (prev.index, prev.position))
+        } else {
+            (s.index.unwrap_or(0), s.position)
+        };
         let session = Session {
             volume: self.volume,
             queue: self.player.queue(),
-            index: s.index.unwrap_or(0),
-            position: s.position,
+            index,
+            position,
             shuffle: self.shuffle,
             repeat: self.repeat == Repeat::All,
             repeat_one: self.repeat == Repeat::One,
@@ -1915,7 +1923,7 @@ impl LibraryUi {
     }
 
     /// Opens the visualizer over everything; `monitor`: the whole screen too.
-    fn open_stage(&mut self, monitor: bool) {
+    pub fn open_stage(&mut self, monitor: bool) {
         let Some(ctx) = self.ctx.clone() else { return };
         let now = ctx.input(|i| i.time);
         self.stage = Some(Stage { opened: now, card: None, styled: now, note: None, fullscreen: false });
@@ -2019,8 +2027,13 @@ impl LibraryUi {
             self.set_style(self.viz.mode.step(1), now);
         }
         let Some(st) = &mut self.stage else { return };
-        if song.as_ref().map(|(_, x)| &x.path) != st.card.as_ref().map(|(p, _)| p) {
-            st.card = song.as_ref().map(|(_, x)| (x.path.clone(), now));
+        let live = self.last.live.clone();
+        let card_key = song
+            .as_ref()
+            .map(|(_, x)| x.path.clone())
+            .or_else(|| live.as_ref().map(|(t, _)| PathBuf::from(t)));
+        if card_key != st.card.as_ref().map(|(p, _)| p.clone()) {
+            st.card = card_key.map(|k| (k, now));
         }
         // 0 → 1 over 0.4 s, held, back to 0 over a second.
         let shown = |since: f64, hold: f64| -> f32 {
@@ -2054,8 +2067,10 @@ impl LibraryUi {
             painter.galley(pos2(rect.right() - 40.0 - g.size().x, rect.top() + 32.0), g, Color32::WHITE);
             animating = true;
         }
-        // The song's card slides up from the bottom left, then away.
-        if let (Some((_, at)), Some((_, x))) = (&st.card, &song) {
+        // The song's (or live stream's) card slides up from the bottom left, then away.
+        if let Some((_, at)) = &st.card
+            && (song.is_some() || live.is_some())
+        {
             let a = shown(*at, 6.0);
             if a > 0.0 {
                 animating = true;
@@ -2063,16 +2078,27 @@ impl LibraryUi {
                 let card = Rect::from_min_size(pos2(rect.left() + 40.0, rect.bottom() - 40.0 - 112.0 + (1.0 - ease) * 180.0), vec2(520.0f32.min(rect.width() - 80.0), 112.0));
                 painter.rect_filled(card, 16.0, Color32::from_black_alpha(150));
                 let cover = Rect::from_min_size(card.min + vec2(14.0, 14.0), vec2(84.0, 84.0));
-                match (album, &lib) {
-                    (Some(al), Some(l)) => self.paint_cover(ui, l, al, cover, 256),
-                    _ => theme::disc(ui.painter(), cover.center(), 34.0, None, None, true),
+                if let Some((_, _)) = &song {
+                    match (album, &lib) {
+                        (Some(al), Some(l)) => self.paint_cover(ui, l, al, cover, 256),
+                        _ => theme::disc(ui.painter(), cover.center(), 34.0, None, None, true),
+                    }
+                } else {
+                    theme::disc(ui.painter(), cover.center(), 34.0, Some((now * 0.45) as f32), None, true);
                 }
                 let tx = cover.right() + 18.0;
                 let w = card.right() - tx - 16.0;
-                let artist = if x.artist.is_empty() { x.album_artist.clone() } else { x.artist.clone() };
-                let sub = if x.album.is_empty() { artist } else { format!("{artist} — {}", x.album) };
-                let t = theme::one_line(ui, &x.title, theme::bold(24.0), Color32::WHITE, w);
-                let s2 = theme::one_line(ui, &sub, theme::medium(16.0), Color32::from_white_alpha(200), w);
+                let (title_text, sub_text) = match (&song, &live) {
+                    (Some((_, x)), _) => {
+                        let artist = if x.artist.is_empty() { x.album_artist.clone() } else { x.artist.clone() };
+                        let sub = if x.album.is_empty() { artist } else { format!("{artist} — {}", x.album) };
+                        (x.title.clone(), sub)
+                    }
+                    (None, Some((t, s))) => (t.clone(), s.clone()),
+                    (None, None) => (String::new(), String::new()),
+                };
+                let t = theme::one_line(ui, &title_text, theme::bold(24.0), Color32::WHITE, w);
+                let s2 = theme::one_line(ui, &sub_text, theme::medium(16.0), Color32::from_white_alpha(200), w);
                 painter.galley(pos2(tx, card.top() + 26.0), t, Color32::WHITE);
                 painter.galley(pos2(tx, card.top() + 62.0), s2, Color32::WHITE);
             }
@@ -2100,38 +2126,57 @@ impl LibraryUi {
         ui.painter().line_segment([outer.left_top(), outer.right_top()], egui::Stroke::new(1.0, p.line));
         let full = outer.shrink2(vec2(16.0, 10.0));
         let lib = self.lib.clone();
-        let song = self.now().and_then(|i| Some((i, lib.as_ref()?.songs.get(i)?.clone())));
+        let live = s.live.clone();
+        let song = if live.is_none() {
+            self.now().and_then(|i| Some((i, lib.as_ref()?.songs.get(i)?.clone())))
+        } else {
+            None
+        };
         // Left: cover and names.
         let left = Rect::from_min_size(full.min, vec2(320.0, full.height()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
             let (rect, resp) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::click());
-            let album = song.as_ref().and_then(|(i, _)| lib.as_ref()?.albums.iter().position(|a| a.songs.contains(i)));
-            match (album, &lib) {
-                (Some(a), Some(l)) => self.paint_cover(ui, l, a, rect, 256),
-                _ => {
-                    ui.painter().rect_filled(rect, 8.0, p.card);
-                    theme::disc(ui.painter(), rect.center(), 20.0, None, None, ui.visuals().dark_mode);
+            if live.is_some() {
+                ui.painter().rect_filled(rect, 8.0, p.card);
+                let spin = (s.state == State::Playing).then(|| ui.input(|i| (i.time * 0.6) as f32));
+                theme::disc(ui.painter(), rect.center(), 20.0, spin, None, ui.visuals().dark_mode);
+                if resp.on_hover_text("Background music").clicked() {
+                    self.show_ambient = true;
                 }
-            }
-            if resp.on_hover_text("Now Playing").clicked() && song.is_some() {
-                // As the sidebar's Now Playing: from any tab, and over a search.
-                self.open_now();
-                self.show_library = true;
+            } else {
+                let album = song.as_ref().and_then(|(i, _)| lib.as_ref()?.albums.iter().position(|a| a.songs.contains(i)));
+                match (album, &lib) {
+                    (Some(a), Some(l)) => self.paint_cover(ui, l, a, rect, 256),
+                    _ => {
+                        ui.painter().rect_filled(rect, 8.0, p.card);
+                        theme::disc(ui.painter(), rect.center(), 20.0, None, None, ui.visuals().dark_mode);
+                    }
+                }
+                if resp.on_hover_text("Now Playing").clicked() && song.is_some() {
+                    // As the sidebar's Now Playing: from any tab, and over a search.
+                    self.open_now();
+                    self.show_library = true;
+                }
             }
             ui.add_space(4.0);
             ui.vertical(|ui| {
                 let w = ui.available_width() - 8.0;
-                match &song {
-                    Some((_, x)) => {
-                        let t = theme::one_line(ui, &x.title, theme::medium(14.5), p.text, w);
-                        ui.label(t);
-                        let artist = if x.artist.is_empty() { x.album_artist.clone() } else { x.artist.clone() };
-                        let sub = if x.album.is_empty() { artist } else { format!("{artist} — {}", x.album) };
-                        ui.label(theme::one_line(ui, &sub, egui::FontId::proportional(13.0), p.dim, w));
-                    }
-                    None => {
-                        ui.label(egui::RichText::new("Nothing playing").color(p.dim));
-                        ui.label(egui::RichText::new("Pick an album and press play").small().color(p.faint));
+                if let Some((title, sub)) = &live {
+                    ui.label(theme::one_line(ui, title, theme::medium(14.5), p.text, w));
+                    ui.label(theme::one_line(ui, sub, egui::FontId::proportional(13.0), p.dim, w));
+                } else {
+                    match &song {
+                        Some((_, x)) => {
+                            let t = theme::one_line(ui, &x.title, theme::medium(14.5), p.text, w);
+                            ui.label(t);
+                            let artist = if x.artist.is_empty() { x.album_artist.clone() } else { x.artist.clone() };
+                            let sub = if x.album.is_empty() { artist } else { format!("{artist} — {}", x.album) };
+                            ui.label(theme::one_line(ui, &sub, egui::FontId::proportional(13.0), p.dim, w));
+                        }
+                        None => {
+                            ui.label(egui::RichText::new("Nothing playing").color(p.dim));
+                            ui.label(egui::RichText::new("Pick an album and press play").small().color(p.faint));
+                        }
                     }
                 }
             });
@@ -2169,10 +2214,14 @@ impl LibraryUi {
             }
             if mini_viz {
                 ui.add_space(12.0);
-                if self.viz.mini(ui, &self.player, vec2(64.0, 26.0)).clicked() && song.is_some() {
-                    self.now_tab = NowTab::Visualizer;
-                    self.open_now();
-                    self.show_library = true;
+                if self.viz.mini(ui, &self.player, vec2(64.0, 26.0)).clicked() && (song.is_some() || live.is_some()) {
+                    if live.is_some() {
+                        self.open_stage(false);
+                    } else {
+                        self.now_tab = NowTab::Visualizer;
+                        self.open_now();
+                        self.show_library = true;
+                    }
                 }
             }
         });
@@ -2185,58 +2234,76 @@ impl LibraryUi {
                 let row_w = 34.0 * 4.0 + 46.0 + 8.0 * 4.0;
                 ui.add_space((ui.available_width() - row_w) / 2.0);
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let sh = theme::icon_button(ui, Icon::Shuffle, 34.0, if self.shuffle { "Shuffle: on" } else { "Shuffle: off" });
-                if sh.clicked() {
-                    self.toggle_shuffle();
-                }
-                if theme::icon_button(ui, Icon::Prev, 34.0, "Previous (or start of the song)").clicked() {
-                    self.player.prev();
-                }
+                let sh = ui.add_enabled_ui(live.is_none(), |ui| {
+                    let b = theme::icon_button(ui, Icon::Shuffle, 34.0, if self.shuffle { "Shuffle: on" } else { "Shuffle: off" });
+                    if b.clicked() {
+                        self.toggle_shuffle();
+                    }
+                    b
+                }).inner;
+                ui.add_enabled_ui(live.is_none(), |ui| {
+                    if theme::icon_button(ui, Icon::Prev, 34.0, "Previous (or start of the song)").clicked() {
+                        self.player.prev();
+                    }
+                });
                 let (rect, resp) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::click());
                 theme::brass_rect(ui.painter(), rect, 23.0, if resp.hovered() { 1.0 } else { 0.9 });
                 let icon = if s.state == State::Playing { Icon::Pause } else { Icon::Play };
                 theme::paint_icon(ui.painter(), rect.shrink(14.0), icon, theme::ON_BRASS);
                 if resp.clicked() {
-                    if s.queue_len == 0 {
+                    if live.is_some() || s.queue_len > 0 {
+                        self.player.toggle();
+                    } else {
                         // Nothing queued: play the album on screen, else everything.
                         if let (NavView::Album { artist, title }, Some(l)) = (self.nav.current().clone(), &lib)
                             && let Some(a) = Self::resolve_album(l, &artist, &title)
                         {
                             self.actions.push(Action::Play(l.albums[a].songs.clone(), 0));
                         }
-                    } else {
-                        self.player.toggle();
                     }
                 }
-                if theme::icon_button(ui, Icon::Next, 34.0, "Next").clicked() {
-                    self.player.next();
-                }
-                let rp = theme::icon_button(ui, Icon::Repeat, 34.0, match self.repeat {
-                    Repeat::Off => "Repeat: off",
-                    Repeat::All => "Repeat: all",
-                    Repeat::One => "Repeat: this song",
+                ui.add_enabled_ui(live.is_none(), |ui| {
+                    if theme::icon_button(ui, Icon::Next, 34.0, "Next").clicked() {
+                        self.player.next();
+                    }
                 });
-                if rp.clicked() {
-                    self.cycle_repeat();
+                let rp = ui.add_enabled_ui(live.is_none(), |ui| {
+                    let b = theme::icon_button(ui, Icon::Repeat, 34.0, match self.repeat {
+                        Repeat::Off => "Repeat: off",
+                        Repeat::All => "Repeat: all",
+                        Repeat::One => "Repeat: this song",
+                    });
+                    if b.clicked() {
+                        self.cycle_repeat();
+                    }
+                    b
+                }).inner;
+                if live.is_none() {
+                    self.mode_marks(ui, &sh, &rp, 2.0);
                 }
-                self.mode_marks(ui, &sh, &rp, 2.0);
             });
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                // Paused or not started yet (a queue restored at start), the player
-                // knows no length: use the library's.
-                let dur = s.duration.or_else(|| song.as_ref().map(|(_, x)| x.seconds).filter(|&d| d > 0.0)).unwrap_or(0.0);
-                let pos = self.seek_preview.map(|f| f as f64 * dur).unwrap_or(s.position);
-                let label = |t: f64| egui::RichText::new(mmss(t)).font(egui::FontId::monospace(12.0)).color(p.dim);
-                ui.label(label(pos));
-                let w = ui.available_width() - 48.0;
-                let frac = if dur > 0.0 { (s.position / dur) as f32 } else { 0.0 };
-                let wave = song.as_ref().and_then(|(_, x)| self.waves.get(ui.ctx(), &x.path));
-                if let Some(f) = crate::visualizer::wave_seek_bar(ui, w, 18.0, frac, &mut self.seek_preview, wave.as_deref().map(|v| v.as_slice()))
-                    && dur > 0.0
-                {
-                    self.player.seek(f as f64 * dur);
+                if live.is_some() {
+                    ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                        ui.label(egui::RichText::new("Continuous stream · Vocal-free").small().color(p.dim));
+                    });
+                } else {
+                    // Paused or not started yet (a queue restored at start), the player
+                    // knows no length: use the library's.
+                    let dur = s.duration.or_else(|| song.as_ref().map(|(_, x)| x.seconds).filter(|&d| d > 0.0)).unwrap_or(0.0);
+                    let pos = self.seek_preview.map(|f| f as f64 * dur).unwrap_or(s.position);
+                    let label = |t: f64| egui::RichText::new(mmss(t)).font(egui::FontId::monospace(12.0)).color(p.dim);
+                    ui.label(label(pos));
+                    let w = ui.available_width() - 48.0;
+                    let frac = if dur > 0.0 { (s.position / dur) as f32 } else { 0.0 };
+                    let wave = song.as_ref().and_then(|(_, x)| self.waves.get(ui.ctx(), &x.path));
+                    if let Some(f) = crate::visualizer::wave_seek_bar(ui, w, 18.0, frac, &mut self.seek_preview, wave.as_deref().map(|v| v.as_slice()))
+                        && dur > 0.0
+                    {
+                        self.player.seek(f as f64 * dur);
+                    }
+                    ui.label(label(dur));
                 }
-                ui.label(label(dur));
             });
         });
         self.run_actions();
@@ -2244,6 +2311,10 @@ impl LibraryUi {
 
     pub fn playing(&self) -> bool {
         self.last.state == State::Playing
+    }
+
+    pub fn is_live_playing(&self) -> bool {
+        self.last.state == State::Playing && self.last.live.is_some()
     }
 
     pub fn has_song(&self) -> bool {

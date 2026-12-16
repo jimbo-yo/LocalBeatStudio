@@ -21,6 +21,7 @@ use localbeat_engine::{self as engine, Event, Frontend, Options, ReleaseChoice, 
 use localbeat_platform::phone_notify;
 
 mod ai_enrich_tab;
+mod ambient_tab;
 mod cover_cache;
 mod cover_tab;
 mod import_tab;
@@ -43,6 +44,7 @@ mod welcome_ui;
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Library,
+    Ambient,
     Repairs,
     Rip,
     Phone,
@@ -254,6 +256,7 @@ struct App {
     tab: Tab,
     phone: phone_tab::PhoneTab,
     ai_enrich: ai_enrich_tab::AiEnrichTab,
+    ambient: ambient_tab::AmbientTab,
     covers: cover_tab::CoverTab,
     review: review_tab::ReviewTab,
     import: import_tab::ImportTab,
@@ -328,6 +331,7 @@ impl App {
             tab: Tab::Library,
             phone: phone_tab::PhoneTab::new(),
             ai_enrich: ai_enrich_tab::AiEnrichTab::new(),
+            ambient: ambient_tab::AmbientTab::new(),
             covers: cover_tab::CoverTab::new(),
             review: review_tab::ReviewTab::new(),
             import: import_tab::ImportTab::new(),
@@ -371,6 +375,7 @@ impl App {
             }
             app.library.set_demo_volume();
             app.tab = match demo.as_str() {
+                "ambient" | "background" => Tab::Ambient,
                 "phone" => Tab::Phone,
                 "ai" | "ai-enrich" => Tab::AiEnrich,
                 "repairs" => Tab::Repairs,
@@ -646,6 +651,13 @@ impl App {
                         self.tab = Tab::Library;
                         self.library.open_page(page);
                     }
+                }
+                let bg_status = self.library.is_live_playing().then_some(("", theme::brass(ui)));
+                if theme::nav_item(ui, theme::Icon::Ambient, "Background", self.tab == Tab::Ambient, bg_status)
+                    .on_hover_text("Continuous vocal-free background music")
+                    .clicked()
+                {
+                    self.tab = Tab::Ambient;
                 }
                 ui.add_space(16.0);
 
@@ -1198,11 +1210,23 @@ impl App {
             self.library.rescan(ctx);
             self.pusher.kick();
         }
-        // Folders and files dropped on the window: imported (admin computers).
+        // Folders and files dropped on the window: .sf2 SoundFonts go to Background;
+        // other music folders/files go to Import (admin computers).
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
-        if !dropped.is_empty() && self.prefs.is_admin() {
-            self.tab = Tab::Import;
-            self.import.add_paths(&self.settings, &self.prefs, dropped, ctx);
+        if !dropped.is_empty() {
+            let (sf2_files, other_files): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| {
+                p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("sf2"))
+            });
+            if !sf2_files.is_empty() {
+                for line in self.ambient.import_paths(sf2_files, &self.settings, &mut self.prefs) {
+                    self.log(line);
+                }
+                self.tab = Tab::Ambient;
+            }
+            if !other_files.is_empty() && self.prefs.is_admin() {
+                self.tab = Tab::Import;
+                self.import.add_paths(&self.settings, &self.prefs, other_files, ctx);
+            }
         }
         for line in self.ai_enrich.poll(&self.settings, ctx) {
             self.log(line);
@@ -1273,6 +1297,9 @@ impl App {
         if std::mem::take(&mut self.library.show_library) {
             self.tab = Tab::Library;
         }
+        if std::mem::take(&mut self.library.show_ambient) {
+            self.tab = Tab::Ambient;
+        }
         // egui reserves a little less than a bottom panel draws (the panels
         // drawn next overlap its top); the bar lays itself out below the
         // point where they really end.
@@ -1305,6 +1332,22 @@ impl App {
                     .show(ui, |ui| self.library.queue_panel(ui));
             }
             egui::CentralPanel::default().frame(page).show(ui, |ui| self.library.page_ui(ui));
+            self.choice_window(ctx);
+            return;
+        }
+        if self.tab == Tab::Ambient {
+            egui::CentralPanel::default().frame(page).show(ui, |ui| {
+                theme::page_header(
+                    ui,
+                    "Background",
+                    "Continuous vocal-free music generated locally in real time",
+                    |_| {},
+                );
+                self.ambient.ui(ui, &self.settings, &mut self.prefs, &self.library.player);
+            });
+            if std::mem::take(&mut self.ambient.open_visualizer) {
+                self.library.open_stage(false);
+            }
             self.choice_window(ctx);
             return;
         }
