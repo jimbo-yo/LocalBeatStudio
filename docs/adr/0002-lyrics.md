@@ -34,7 +34,9 @@ the details. Nothing about lyrics existed in code before it.
    FLAC library. Server copies are written in place through
    `localbeat-retag` (a new `lyrics` field on its JSON line, like ADR-0001's
    genres and moods, then a rescan), so only from an admin computer with the
-   writer key on the home network; listener computers only read.
+   writer key on the home network; listener computers only read. Studio sends
+   lyrics to the server only if it lists the `songLyrics` extension (an older
+   server would ignore the field and still answer `updated`).
    Miscellaneous (MP3/AAC) is out for now; `.m4p` never.
 6. **When fetched**: one fetch-and-write path in core, used by
    - a resumable batch: `localbeat lyrics [--album ID]` and a "Find lyrics"
@@ -48,17 +50,22 @@ the details. Nothing about lyrics existed in code before it.
    if nothing, `/api/search` and take the closest. Accepted only if LRCLIB's
    duration is within **±2 s** of the file's. Anything else is not found: no
    fuzzy guesses, no "close" results to review.
-8. **State.** `<config>/lyrics/state.json`, keyed by MusicBrainz recording ID
-   (path when there is none): synced / plain / instrumental / not found, with
-   the date. Only found lyrics are written into files. Instrumental is never
+8. **State.** `<config>/lyrics/state.json`, keyed by the song's local path
+   (`server:<path>` for a song only on the server; Studio's library has no
+   recording IDs): synced / plain / instrumental / not found, the date, and
+   the MD5 of the lyrics we wrote. Only found lyrics are written into files. Instrumental is never
    retried; not found is retried after 90 days. The file is per computer: two
    admin computers may both ask LRCLIB, which is harmless (rule 9 stops a
    second write).
 9. **Existing lyrics win.** A file that already has `LYRICS` or
    `UNSYNCEDLYRICS` (Picard, an older rip, an import) is never overwritten.
    Exception: lyrics Studio wrote itself (recorded in the state file) are
-   upgraded from plain to synced when LRCLIB later has them. Every write keeps
-   an undo backup, as ADR-0001's retag does.
+   upgraded from plain to synced when LRCLIB later has them. "Ours" = the
+   text's MD5 matches the one in the state file. The server applies the same
+   rule itself (compare-and-swap): the retag line carries `lyrics_ours_md5`,
+   and the server answers `kept <path>` when other lyrics are there. Since
+   only lyrics we wrote are ever replaced, the undo is removing ours (by the
+   same fingerprint), not a backup file.
 10. **Studio shows them** in a fourth Now Playing tab, **Lyrics** (after
     Queue, Details, Visualizer): synced = the current line highlighted and
     followed, click a line to seek; plain = scrollable text; none = says so,
