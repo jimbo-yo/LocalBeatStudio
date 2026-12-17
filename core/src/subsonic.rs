@@ -215,10 +215,22 @@ impl Subsonic {
     }
 
     pub fn supports_soundfonts(&self) -> Result<bool> {
+        self.supports_extension("localbeatSoundFonts")
+    }
+
+    /// Whether the server lists this OpenSubsonic extension.
+    pub fn supports_extension(&self, name: &str) -> Result<bool> {
         let v = self.call("getOpenSubsonicExtensions", &[])?;
         Ok(v["openSubsonicExtensions"]
             .as_array()
-            .is_some_and(|list| list.iter().any(|e| e["name"].as_str() == Some("localbeatSoundFonts"))))
+            .is_some_and(|list| list.iter().any(|e| e["name"].as_str() == Some(name))))
+    }
+
+    /// A song's lyrics (OpenSubsonic `getLyricsBySongId`, extension
+    /// `songLyrics`), as LRC text when synced, else plain; None if it has none.
+    pub fn song_lyrics(&self, id: &str) -> Result<Option<String>> {
+        let v = self.call("getLyricsBySongId", &[("id", id)])?;
+        Ok(structured_lyrics_text(&v["lyricsList"]))
     }
 
     pub fn soundfonts(&self) -> Result<ServerSoundFonts> {
@@ -677,10 +689,49 @@ fn albums_match(r: &Value, artist: &str, album: &str) -> bool {
     })
 }
 
+/// The text of a `lyricsList` (OpenSubsonic `structuredLyrics`): the first
+/// synced set as LRC (`[mm:ss.xx]line`, the set's `offset` applied), else the
+/// first plain set's lines.
+fn structured_lyrics_text(list: &Value) -> Option<String> {
+    let sets = list["structuredLyrics"].as_array()?;
+    let set = sets.iter().find(|x| x["synced"].as_bool() == Some(true)).or_else(|| sets.first())?;
+    let lines = set["line"].as_array()?;
+    let synced = set["synced"].as_bool() == Some(true);
+    let offset = set["offset"].as_i64().unwrap_or(0);
+    let text: Vec<String> = lines
+        .iter()
+        .map(|l| {
+            let value = l["value"].as_str().unwrap_or("");
+            match (synced, l["start"].as_i64()) {
+                (true, Some(ms)) => {
+                    let ms = (ms + offset).max(0);
+                    format!("[{:02}:{:02}.{:02}]{value}", ms / 60_000, ms / 1000 % 60, ms % 1000 / 10)
+                }
+                _ => value.to_string(),
+            }
+        })
+        .collect();
+    let text = text.join("\n");
+    (!text.trim().is_empty()).then_some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn structured_lyrics_become_lrc_or_plain() {
+        let synced = json!({"structuredLyrics": [
+            {"lang": "xxx", "synced": false, "line": [{"value": "plain"}]},
+            {"lang": "xxx", "synced": true, "offset": -100, "line": [
+                {"start": 1100, "value": "One"}, {"start": 62_500, "value": "Two"}]}]});
+        assert_eq!(structured_lyrics_text(&synced).as_deref(), Some("[00:01.00]One\n[01:02.40]Two"));
+        let plain = json!({"structuredLyrics": [{"synced": false, "line": [{"value": "a"}, {"value": "b"}]}]});
+        assert_eq!(structured_lyrics_text(&plain).as_deref(), Some("a\nb"));
+        assert_eq!(structured_lyrics_text(&json!({})), None);
+        assert_eq!(structured_lyrics_text(&json!({"structuredLyrics": []})), None);
+    }
 
     #[test]
     fn token_is_md5_of_password_and_salt() {

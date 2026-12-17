@@ -589,6 +589,16 @@ fn read_song(p: &Path, origin: Origin, size: u64, mtime: i64, ctime: i64, ctime_
 /// Extra tags for a song's details view, as (label, value), in a fixed
 /// order: what the library index doesn't keep. Unknown or empty ones are
 /// left out.
+/// One file as a library song, read now (the library cache untouched): for
+/// work on files just written (lyrics after a rip or import).
+pub fn read_file(p: &Path, origin: Origin) -> Result<Song> {
+    let md = std::fs::metadata(p).with_context(|| format!("reading {}", p.display()))?;
+    let mtime = secs(md.modified()).unwrap_or(0);
+    let added = secs(md.created()).unwrap_or(mtime);
+    let (ctime, ctime_nsec) = file_ctime(&md);
+    read_song(p, origin, md.len(), mtime, ctime, ctime_nsec, added)
+}
+
 pub fn song_details(path: &Path) -> Vec<(String, String)> {
     let opts = lofty::config::ParseOptions::new().parsing_mode(lofty::config::ParsingMode::Relaxed);
     let Ok(tf) = lofty::probe::Probe::open(path).and_then(|pr| pr.options(opts).read()) else { return Vec::new() };

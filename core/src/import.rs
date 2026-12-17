@@ -637,13 +637,22 @@ pub struct Report {
     pub album_dir: PathBuf,
     /// The album's name in the outbox, if it was queued for the server.
     pub queued: Option<String>,
+    /// What `after_write` said (the lyrics found, ADR-0002).
+    pub after_write: Option<String>,
 }
 
 /// Writes the plan: each file to `.part` then renamed, never over an
 /// existing one; the cover as cover.jpg (if the folder has none) and in each
 /// file (unless the release gave none: then the files' own). The album is
-/// queued for the server. `progress(done, total, file)`.
-pub fn import(s: &Settings, plan: &Plan, cover: Option<&Picture>, progress: &dyn Fn(usize, usize, &str)) -> Result<Report> {
+/// queued for the server. `progress(done, total, file)`. `after_write` gets
+/// the files written, before the album is queued (still locked): lyrics.
+pub fn import(
+    s: &Settings,
+    plan: &Plan,
+    cover: Option<&Picture>,
+    progress: &dyn Fn(usize, usize, &str),
+    after_write: &dyn Fn(&[PathBuf]) -> Option<String>,
+) -> Result<Report> {
     let mut r = Report { album_dir: plan.album_dir.clone(), ..Default::default() };
     for f in &plan.files {
         if in_library(s, &f.src) {
@@ -658,6 +667,7 @@ pub fn import(s: &Settings, plan: &Plan, cover: Option<&Picture>, progress: &dyn
         None => None,
     };
     let total = plan.files.len();
+    let mut written = Vec::new();
     for (i, f) in plan.files.iter().enumerate() {
         let file_name = f.dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         progress(i, total, &file_name);
@@ -667,7 +677,10 @@ pub fn import(s: &Settings, plan: &Plan, cover: Option<&Picture>, progress: &dyn
         }
         let res = if f.encode { write_flac(f, cover) } else { write_copy(f, cover) };
         match res {
-            Ok(()) => r.written += 1,
+            Ok(()) => {
+                r.written += 1;
+                written.push(f.dest.clone());
+            }
             Err(e) => r.failed.push((f.src.clone(), format!("{e:#}"))),
         }
     }
@@ -680,6 +693,9 @@ pub fn import(s: &Settings, plan: &Plan, cover: Option<&Picture>, progress: &dyn
                 r.failed.push((p, e.to_string()));
             }
         }
+    }
+    if !written.is_empty() {
+        r.after_write = after_write(&written);
     }
     if r.written > 0
         && let Some(n) = name
@@ -976,7 +992,7 @@ mod tests {
         assert!(a.lossless());
         assert_eq!((a.artist.as_str(), a.album.as_str(), a.tracks[0].title.as_str()), ("Band", "Rec", "Opening"));
         let plan = plan(&s, a, &Choice::AsIs, &[]);
-        let r = import(&s, &plan, None, &|_, _, _| {}).unwrap();
+        let r = import(&s, &plan, None, &|_, _, _| {}, &|_| None).unwrap();
         assert_eq!((r.written, r.skipped, r.failed.len()), (1, 0, 0), "{:?}", r.failed);
         let out = s.flac_dir.join("Band").join("Rec").join("01. Band - Opening.flac");
         let spec = audio_source::pcm_spec(&out).unwrap();
@@ -993,9 +1009,9 @@ mod tests {
         assert_eq!(r.queued.as_deref(), Some("Band/Rec"));
         assert_eq!(Outbox::load(&s).pending(), ["Band/Rec"]);
         // Again: nothing is overwritten.
-        let again = import(&s, &plan, None, &|_, _, _| {}).unwrap();
+        let again = import(&s, &plan, None, &|_, _, _| {}, &|_| None).unwrap();
         assert_eq!((again.written, again.skipped), (0, 1));
-        assert!(import(&s, &crate::import::plan(&s, &gather(std::slice::from_ref(&s.flac_dir)).albums[0], &Choice::AsIs, &[]), None, &|_, _, _| {}).is_err(), "not from the library itself");
+        assert!(import(&s, &crate::import::plan(&s, &gather(std::slice::from_ref(&s.flac_dir)).albums[0], &Choice::AsIs, &[]), None, &|_, _, _| {}, &|_| None).is_err(), "not from the library itself");
     }
 
     #[test]
@@ -1023,7 +1039,7 @@ mod tests {
         };
         let plan = plan(&s, a, &Choice::Release(&p), &["Ambient".into()]);
         let pic = cover::picture(include_bytes!("../../gui/assets/localbeat-256.png").to_vec()).ok();
-        let r = import(&s, &plan, pic.as_ref(), &|_, _, _| {}).unwrap();
+        let r = import(&s, &plan, pic.as_ref(), &|_, _, _| {}, &|_| None).unwrap();
         assert_eq!((r.written, r.failed.len()), (1, 0), "{:?}", r.failed);
         let out = s.misc_dir.join("Sine Wave").join("Tone Poems").join("03. Sine Wave - A 440.m4a");
         let info = audio_source::read_info(&out).unwrap();

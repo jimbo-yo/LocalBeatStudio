@@ -416,6 +416,9 @@ pub fn undo_album(s: &Settings, sp: &ServerPrefs, album_id: &str) -> Result<Stri
 pub(crate) struct ServerRetagResult {
     pub(crate) updated: usize,
     pub(crate) updated_rels: BTreeSet<String>,
+    /// Songs the server left alone because they already had other lyrics
+    /// (`kept FLAC/<rel>`, lyrics only: ADR-0002).
+    pub(crate) kept_rels: BTreeSet<String>,
     pub(crate) notes: Vec<String>,
 }
 
@@ -473,6 +476,7 @@ pub(crate) fn send_server_retag(
     let mut res = ServerRetagResult {
         updated: 0,
         updated_rels: BTreeSet::new(),
+        kept_rels: BTreeSet::new(),
         notes: Vec::new(),
     };
     let mut answered = false;
@@ -483,6 +487,10 @@ pub(crate) fn send_server_retag(
             // Strip leading "FLAC/" or "Miscellaneous/" to match the relative song path.
             let rel = rest.split_once('/').map(|(_, r)| r).unwrap_or(rest);
             res.updated_rels.insert(rel.to_string());
+        } else if let Some(rest) = line.strip_prefix("kept ") {
+            answered = true;
+            let rel = rest.split_once('/').map(|(_, r)| r).unwrap_or(rest);
+            res.kept_rels.insert(rel.to_string());
         } else if line.starts_with("missing ") {
             answered = true;
         } else if let Some(rest) = line.strip_prefix("refused ") {

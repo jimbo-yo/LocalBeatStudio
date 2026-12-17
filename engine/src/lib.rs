@@ -20,6 +20,7 @@ use localbeat_platform::drive::{self, Drive, DriveIdentity};
 pub mod ai_run;
 pub mod cover_apply;
 pub mod join;
+pub mod lyrics;
 pub mod notify;
 pub mod push;
 pub mod remove;
@@ -588,6 +589,19 @@ pub fn rip_disc(path: &str, s: &Settings, opts: &Options, fe: &dyn Frontend) -> 
                 Ok(_) => {}
                 Err(e) => fe.event(Event::Note(format!("AI enrichment skipped (will catch on next run): {e:#}"))),
             }
+        }
+    }
+
+    // Lyrics from LRCLIB (ADR-0002), also before queuing, so the files go
+    // to the server with them. Never fails or holds up the rip: offline, the
+    // first failed lookup ends it and the songs wait for Find lyrics.
+    if wrote {
+        fe.event(Event::Stage("Finding lyrics".into()));
+        let files: Vec<PathBuf> = std::fs::read_dir(&plan.album_dir)
+            .map(|rd| rd.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        if let Some(msg) = lyrics::for_new_files(s, &files) {
+            fe.event(Event::Note(msg));
         }
     }
 

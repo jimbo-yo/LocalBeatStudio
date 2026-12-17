@@ -44,7 +44,9 @@ the details. Nothing about lyrics existed in code before it.
      instrumental / not found, Stop);
    - rips and imports, while the album's tags are written, so the files carry
      lyrics when queued in the outbox. A failed or offline lookup never
-     delays or fails a rip; the song waits for the batch or Find lyrics;
+     delays or fails a rip (the first failed lookup ends it; only the files
+     here are written, the server gets them with the album); the song waits
+     for the batch or Find lyrics;
    - on demand: "Find lyrics" in Now Playing's Lyrics tab.
 7. **Matching.** `/api/get` with track artist, title, album and duration;
    if nothing, `/api/search` and take the closest. Accepted only if LRCLIB's

@@ -24,6 +24,7 @@ pub mod import;
 pub mod http;
 pub mod join;
 pub mod lock;
+pub mod lyrics;
 pub mod musicbrainz;
 pub mod naming;
 pub mod outbox;
