@@ -206,7 +206,8 @@ app reads it: rename only together with that repo).
 - Picard tag names: ALBUMARTIST, TRACKTOTAL, DISCTOTAL, RELEASETYPE,
   MUSICBRAINZ_*, MUSICBRAINZ_DISCID, CDTOC, ISRC; ORIGINALDATE/ORIGINALYEAR
   (DATE is the CD's own release); up to 3 GENRE values (release group's by
-  votes, else the artist's). Older whipper/cyanrip rips use lowercase keys:
+  votes, else the artist's). LYRICS: LRC text when synced, else plain, from
+  LRCLIB, FLAC only, never overwriting lyrics already there (`docs/adr/0002-lyrics.md`). Older whipper/cyanrip rips use lowercase keys:
   compare keys case-insensitively
 - Phone: Opus 160 kbps (lossy sources at min(160, own bitrate), ≥ 64), tags +
   cover copied, REPLAYGAIN_*/R128_* dropped (opusenc made them a bogus +99.6 dB
