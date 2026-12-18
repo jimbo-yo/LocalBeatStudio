@@ -80,9 +80,10 @@ fn run(s: Settings, ctx: egui::Context, log: Sender<String>, rx: Receiver<()>, s
     loop {
         let prefs = Prefs::load(&s);
         let (waiting, failed) = counts(&s);
+        let active = prefs.server.enabled() || prefs.server.is_local_loopback();
         {
             let mut st = status.lock().unwrap();
-            st.enabled = prefs.server.enabled();
+            st.enabled = active;
             st.waiting = waiting;
             st.failed = failed;
             if st.line.is_empty() {
@@ -90,7 +91,7 @@ fn run(s: Settings, ctx: egui::Context, log: Sender<String>, rx: Receiver<()>, s
             }
         }
         ctx.request_repaint();
-        if prefs.server.enabled() && waiting > 0 {
+        if active && waiting > 0 {
             status.lock().unwrap().sending = true;
             let set = |line: String, current: Option<String>| {
                 let mut st = status.lock().unwrap();

@@ -6,8 +6,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use eframe::egui::{self, RichText};
 use localbeat_core::config::{self, Prefs, Settings};
 use localbeat_core::join::Role;
+use localbeat_core::local_server;
 use localbeat_core::subsonic::Subsonic;
 use localbeat_core::tunnel::{EndpointKind, LinkState};
+use localbeat_engine::local_server as engine_local;
 
 use crate::theme;
 
@@ -19,6 +21,8 @@ enum Msg {
     Drives(Answer<Vec<DriveRow>>),
     Connection(Answer<()>),
     AiTest(Answer<String>),
+    LocalStatus(engine_local::LocalServerStatus),
+    LocalAction(Answer<(Option<Prefs>, String)>, engine_local::LocalServerStatus),
 }
 
 /// Optional tools installed on this computer (checked in the background).
@@ -55,12 +59,20 @@ pub struct SettingsTab {
     ai_testing: bool,
     show_ai_key: bool,
     status: crate::server_status::StatusWindow,
+    local_status: Option<engine_local::LocalServerStatus>,
+    local_checking: bool,
+    local_busy: Option<&'static str>,
+    local_msg: Option<Answer<String>>,
     /// Set by a button: the app starts itself again (new folders).
     pub restart_wanted: bool,
     /// Set by a button: open the "Join with an invite" modal.
     pub open_invite_modal: bool,
     /// Set by a button: open the Admin "Invite a device" QR/link window.
     pub open_admin_invites: bool,
+    /// Set by a button: open the co-located "Connect a phone (Home Wi-Fi)" QR modal.
+    pub open_local_phone_modal: bool,
+    /// Set when local server setup/restart completed and Library should rescan.
+    pub local_server_changed: bool,
 }
 
 fn run_checks() -> Checks {
@@ -169,9 +181,15 @@ impl SettingsTab {
             ai_testing: false,
             show_ai_key: false,
             status: Default::default(),
+            local_status: None,
+            local_checking: false,
+            local_busy: None,
+            local_msg: None,
             restart_wanted: false,
             open_invite_modal: false,
             open_admin_invites: false,
+            open_local_phone_modal: false,
+            local_server_changed: false,
         }
     }
 
@@ -190,7 +208,15 @@ impl SettingsTab {
         }
     }
 
-    pub fn poll(&mut self, _s: &Settings, _prefs: &mut Prefs, _ctx: &egui::Context) -> Vec<String> {
+    fn refresh_local_status(&mut self, s: &Settings, ctx: &egui::Context) {
+        if !self.local_checking {
+            self.local_checking = true;
+            let s = s.clone();
+            self.spawn(ctx, move || Msg::LocalStatus(engine_local::status(&s)));
+        }
+    }
+
+    pub fn poll(&mut self, _s: &Settings, prefs: &mut Prefs, _ctx: &egui::Context) -> Vec<String> {
         let mut log = Vec::new();
         for m in self.rx.try_iter() {
             match m {
@@ -217,6 +243,28 @@ impl SettingsTab {
                     self.ai_testing = false;
                     self.ai_test = Some(r);
                 }
+                Msg::LocalStatus(st) => {
+                    self.local_checking = false;
+                    self.local_status = Some(st);
+                }
+                Msg::LocalAction(res, st) => {
+                    self.local_busy = None;
+                    self.local_status = Some(st);
+                    match res {
+                        Ok((new_prefs, msg)) => {
+                            if let Some(np) = new_prefs {
+                                *prefs = np;
+                            }
+                            log.push(format!("Local server: {msg}"));
+                            self.local_msg = Some(Ok(msg));
+                            self.local_server_changed = true;
+                        }
+                        Err(e) => {
+                            log.push(format!("Local server error: {e}"));
+                            self.local_msg = Some(Err(e));
+                        }
+                    }
+                }
             }
         }
         log
@@ -226,6 +274,9 @@ impl SettingsTab {
         let ctx = ui.ctx().clone();
         if self.checks.is_none() {
             self.refresh_checks(&ctx);
+        }
+        if self.local_status.is_none() {
+            self.refresh_local_status(s, &ctx);
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             self.appearance_card(ui, s, prefs);
@@ -285,7 +336,101 @@ impl SettingsTab {
                 ui.label(RichText::new(format!("This computer is {} on the server, {role}.", prefs.server.login)).color(p.text));
                 ui.label(RichText::new(format!("Music server: {}", prefs.server.url)).color(p.dim));
                 if prefs.server.is_local_loopback() {
-                    ui.colored_label(theme::OK, "Connection: this computer (local server)");
+                    let st = self.local_status.clone();
+                    let running = st.as_ref().is_some_and(|x| x.running);
+                    let lan = st.as_ref().is_some_and(|x| x.config.lan_access);
+                    let mut auto = st.as_ref().is_some_and(|x| x.config.autostart);
+                    let mut lan_toggle = lan;
+                    ui.colored_label(
+                        if running { theme::OK } else { theme::WARN },
+                        if running {
+                            "Local music server: running on this computer"
+                        } else {
+                            "Local music server: stopped"
+                        },
+                    );
+                    if let Some(busy) = self.local_busy {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(busy);
+                        });
+                    } else if st.as_ref().is_some_and(|x| x.configured || x.binary.is_some()) {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if running {
+                                if theme::button(ui, None, "Stop", theme::Kind::Secondary).clicked() {
+                                    self.local_busy = Some("Stopping local server…");
+                                    self.local_msg = None;
+                                    let s = s.clone();
+                                    self.spawn(&ctx, move || {
+                                        let cfg = local_server::load_config(&s);
+                                        let r = engine_local::stop(&s, &cfg)
+                                            .map(|()| (None, "stopped".into()))
+                                            .map_err(|e| format!("{e:#}"));
+                                        Msg::LocalAction(r, engine_local::status(&s))
+                                    });
+                                }
+                                if theme::button(ui, Some(theme::Icon::Refresh), "Restart", theme::Kind::Secondary).clicked() {
+                                    self.local_busy = Some("Restarting local server…");
+                                    self.local_msg = None;
+                                    let s = s.clone();
+                                    self.spawn(&ctx, move || {
+                                        let cfg = local_server::load_config(&s);
+                                        let r = engine_local::restart(&s, &cfg)
+                                            .map(|()| (None, "restarted".into()))
+                                            .map_err(|e| format!("{e:#}"));
+                                        Msg::LocalAction(r, engine_local::status(&s))
+                                    });
+                                }
+                            } else if theme::button(ui, Some(theme::Icon::Server), "Start server", theme::Kind::Primary).clicked() {
+                                self.local_busy = Some("Starting local server…");
+                                self.local_msg = None;
+                                let s = s.clone();
+                                self.spawn(&ctx, move || {
+                                    let cfg = local_server::load_config(&s);
+                                    let r = engine_local::start(&s, &cfg)
+                                        .map(|()| (None, "started".into()))
+                                        .map_err(|e| format!("{e:#}"));
+                                    Msg::LocalAction(r, engine_local::status(&s))
+                                });
+                            }
+                        });
+                        ui.add_space(4.0);
+                        if ui.checkbox(&mut auto, "Start automatically when I sign in").changed() {
+                            self.local_busy = Some("Updating autostart…");
+                            self.local_msg = None;
+                            let s = s.clone();
+                            self.spawn(&ctx, move || {
+                                let mut cfg = local_server::load_config(&s);
+                                cfg.autostart = auto;
+                                let r = local_server::save_config(&s, &cfg)
+                                    .and_then(|()| engine_local::set_autostart(&s, auto))
+                                    .map(|()| (None, if auto { "autostart enabled".into() } else { "autostart disabled".into() }))
+                                    .map_err(|e| format!("{e:#}"));
+                                Msg::LocalAction(r, engine_local::status(&s))
+                            });
+                        }
+                        if ui.checkbox(&mut lan_toggle, "Allow phones on my home Wi-Fi").changed() {
+                            self.local_busy = Some("Updating home Wi-Fi access…");
+                            self.local_msg = None;
+                            let s = s.clone();
+                            self.spawn(&ctx, move || {
+                                let mut cfg = local_server::load_config(&s);
+                                cfg.lan_access = lan_toggle;
+                                let r = local_server::save_config(&s, &cfg)
+                                    .and_then(|()| engine_local::restart(&s, &cfg))
+                                    .map(|()| (None, if lan_toggle { "home Wi-Fi enabled".into() } else { "loopback only".into() }))
+                                    .map_err(|e| format!("{e:#}"));
+                                Msg::LocalAction(r, engine_local::status(&s))
+                            });
+                        }
+                    }
+                    if let Some(res) = &self.local_msg {
+                        match res {
+                            Ok(m) => { ui.colored_label(theme::OK, m); }
+                            Err(e) => { ui.colored_label(theme::ERR, e); }
+                        }
+                    }
                 } else if prefs.server.tunnel.is_some() {
                     match localbeat_core::tunnel::active_link_state() {
                         Some(LinkState::Connected(EndpointKind::Lan)) => {
@@ -307,12 +452,20 @@ impl SettingsTab {
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if prefs.is_admin()
-                        && theme::button(ui, Some(theme::Icon::Server), "Invite a device…", theme::Kind::Primary)
+                    if prefs.is_admin() {
+                        if prefs.server.is_local_loopback() {
+                            if theme::button(ui, Some(theme::Icon::Server), "Connect a phone (Wi-Fi QR)…", theme::Kind::Primary)
+                                .on_hover_text("Show a QR code to connect LocalBeat on your phone over home Wi-Fi")
+                                .clicked()
+                            {
+                                self.open_local_phone_modal = true;
+                            }
+                        } else if theme::button(ui, Some(theme::Icon::Server), "Invite a device…", theme::Kind::Primary)
                             .on_hover_text("Create a QR code or link to connect a phone or another computer")
                             .clicked()
-                    {
-                        self.open_admin_invites = true;
+                        {
+                            self.open_admin_invites = true;
+                        }
                     }
                     if theme::button(ui, Some(theme::Icon::Refresh), "Check the connection", theme::Kind::Secondary).clicked() {
                         self.connection = None;
@@ -358,8 +511,36 @@ impl SettingsTab {
             } else {
                 ui.label("Connect to your music server with a one-time invite link from the server admin (works at home and away).");
                 ui.add_space(8.0);
-                if theme::button(ui, Some(theme::Icon::Server), "Join with an invite link…", theme::Kind::Primary).clicked() {
-                    self.open_invite_modal = true;
+                ui.horizontal(|ui| {
+                    if theme::button(ui, Some(theme::Icon::Server), "Join with an invite link…", theme::Kind::Primary).clicked() {
+                        self.open_invite_modal = true;
+                    }
+                    if self.local_status.as_ref().is_some_and(|x| x.binary.is_some())
+                        && self.local_busy.is_none()
+                        && theme::button(ui, None, "Set up a local server on this computer", theme::Kind::Secondary).clicked()
+                    {
+                        self.local_busy = Some("Setting up local server…");
+                        self.local_msg = None;
+                        let s = s.clone();
+                        let mut np = prefs.clone();
+                        self.spawn(&ctx, move || {
+                            let r = engine_local::setup_and_connect(&s, &mut np, None, true, true, true)
+                                .map(|_| (Some(np), "local server ready".into()))
+                                .map_err(|e| format!("{e:#}"));
+                            Msg::LocalAction(r, engine_local::status(&s))
+                        });
+                    }
+                });
+                if let Some(busy) = self.local_busy {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(busy);
+                    });
+                }
+                if let Some(Err(e)) = &self.local_msg {
+                    ui.add_space(6.0);
+                    ui.colored_label(theme::ERR, e);
                 }
             }
         });
@@ -386,6 +567,18 @@ impl SettingsTab {
                     let path = |t: &str| (!t.trim().is_empty()).then(|| std::path::PathBuf::from(t.trim()));
                     prefs.folders = config::Folders { flac: path(&self.flac), misc: path(&self.misc) };
                     self.folders_saved = prefs.save(s).is_ok();
+                    if self.folders_saved && prefs.server.is_local_loopback() && local_server::exists(s) {
+                        let mut next_s = s.clone();
+                        if let Some(f) = &prefs.folders.flac {
+                            next_s.flac_dir = f.clone();
+                        }
+                        if let Some(m) = &prefs.folders.misc {
+                            next_s.misc_dir = m.clone();
+                        }
+                        let cfg = local_server::load_config(&next_s);
+                        let _ = local_server::write_server_toml(&next_s, &cfg);
+                        let _ = engine_local::restart(&next_s, &cfg);
+                    }
                 }
                 if self.folders_saved {
                     ui.label("Saved: used from the next start.");

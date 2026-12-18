@@ -156,9 +156,25 @@ pub fn old_copies(s: &Settings, songs: &[Song], album: &str) -> Vec<usize> {
 }
 
 /// Whether this computer can take songs off the server: it has a writer key
-/// (an admin computer, docs/joining.md).
+/// (an admin computer, docs/joining.md) or talks to a co-located server.
 pub fn can_remove_from_server(sp: &ServerPrefs) -> bool {
-    sp.enabled()
+    sp.enabled() || sp.is_local_loopback()
+}
+
+fn resolve_local_server_rel(s: &Settings, rel: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for root in [&s.flac_dir, &s.misc_dir] {
+        let mut p = root.clone();
+        for seg in rel.split('/') {
+            if !seg.is_empty() && seg != "." && seg != ".." {
+                p.push(seg);
+            }
+        }
+        if p.is_file() {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// Does it: the server first (waiting for its scan, so the catalogue
@@ -170,6 +186,25 @@ pub fn remove(s: &Settings, sp: &ServerPrefs, plan: &Plan) -> Result<Report> {
             "{} only on the server couldn't be removed: their place there isn't known yet. Try again in a minute (after the library refreshes).",
             files(plan.unknown)
         ));
+    }
+    if sp.is_local_loopback() {
+        let mut local_files: BTreeSet<PathBuf> = plan.local.iter().cloned().collect();
+        for rel in &plan.server {
+            for p in resolve_local_server_rel(s, rel) {
+                local_files.insert(p);
+            }
+        }
+        let files: Vec<PathBuf> = local_files.into_iter().collect();
+        from_here(s, &files, &mut r, &|p: &[&Path]| trash::delete_all(p).map_err(Into::into))?;
+        if r.local_removed > 0
+            && let Some((sub, _)) = localbeat_core::server_library::client(s)
+            && let Err(e) = push::scan(&sub)
+        {
+            r.notes.push(format!(
+                "the local server's scan: {e:#} (they disappear at its next rescan, within 10 minutes)"
+            ));
+        }
+        return Ok(r);
     }
     // Only paths the server could have: a local song outside the library
     // folders has none.

@@ -20,6 +20,7 @@ use localbeat_platform::drive::{self, Drive, DriveIdentity};
 pub mod ai_run;
 pub mod cover_apply;
 pub mod join;
+pub mod local_server;
 pub mod lyrics;
 pub mod notify;
 pub mod push;
@@ -623,7 +624,8 @@ pub fn rip_disc(path: &str, s: &Settings, opts: &Options, fe: &dyn Frontend) -> 
 /// The pusher sends it once the `_ripping` lock is released.
 fn queue_for_server(s: &Settings, album: Option<&str>, fe: &dyn Frontend) {
     let Some(a) = album else { return };
-    if !config::Prefs::load(s).server.enabled() {
+    let sp = config::Prefs::load(s).server;
+    if !sp.enabled() && !sp.is_local_loopback() {
         return;
     }
     match localbeat_core::outbox::Outbox::update(s, |o| o.add(a)) {

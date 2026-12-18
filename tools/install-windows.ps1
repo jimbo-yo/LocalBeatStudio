@@ -80,12 +80,30 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
 } finally { Pop-Location }
 
+$serverManifest = Join-Path (Split-Path -Parent $repo) 'LocalBeatServer\server\Cargo.toml'
+$serverExeSrc = Join-Path (Split-Path -Parent $repo) 'LocalBeatServer\server\target\release\localbeat-server.exe'
+$haveServer = $false
+if (Test-Path $serverManifest) {
+    Write-Host 'Building localbeat-server (release)...'
+    cargo build --release --manifest-path $serverManifest
+    if ($LASTEXITCODE -ne 0) { throw "localbeat-server cargo build failed (exit $LASTEXITCODE)" }
+    $haveServer = Test-Path $serverExeSrc
+}
+
 # --- 4. Install --------------------------------------------------------------
 New-Item -ItemType Directory -Force $dest | Out-Null
 # Left over from earlier installs, once nothing runs them any more.
 Get-ChildItem $dest -Filter '*.old*' -ErrorAction SilentlyContinue |
     ForEach-Object { try { Remove-Item $_.FullName -Force -ErrorAction Stop } catch {} }
-foreach ($exe in 'localbeat-studio.exe', 'localbeat.exe') {
+$copies = @(
+    @{ Name = 'localbeat-studio.exe'; Src = (Join-Path $repo 'target\release\localbeat-studio.exe') },
+    @{ Name = 'localbeat.exe'; Src = (Join-Path $repo 'target\release\localbeat.exe') }
+)
+if ($haveServer) {
+    $copies += @{ Name = 'localbeat-server.exe'; Src = $serverExeSrc }
+}
+foreach ($item in $copies) {
+    $exe = $item.Name
     $target = Join-Path $dest $exe
     if (Test-Path $target) {
         try { Remove-Item $target -Force -ErrorAction Stop }
@@ -94,7 +112,7 @@ foreach ($exe in 'localbeat-studio.exe', 'localbeat.exe') {
             Rename-Item $target "$exe.old-$(Get-Date -Format yyyyMMddHHmmss)"
         }
     }
-    Copy-Item (Join-Path $repo "target\release\$exe") $target
+    Copy-Item $item.Src $target
 }
 
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')

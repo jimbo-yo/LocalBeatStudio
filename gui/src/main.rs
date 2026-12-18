@@ -28,6 +28,7 @@ mod lyrics_ui;
 mod import_tab;
 mod invite_ui;
 mod library_ui;
+mod local_server_ui;
 mod media_keys;
 mod phone_tab;
 mod playlists_ui;
@@ -61,6 +62,14 @@ enum Tab {
 const AUTO_CHOOSE_SECS: u64 = 30;
 
 fn main() -> eframe::Result {
+    if std::env::args().any(|a| a == "--start-local-server-only") {
+        let settings = Settings::load();
+        if localbeat_core::local_server::exists(&settings) {
+            let cfg = localbeat_core::local_server::load_config(&settings);
+            let _ = localbeat_engine::local_server::start(&settings, &cfg);
+        }
+        return Ok(());
+    }
     // Linux: draw with OpenGL unless the user picked a backend. On the Fedora
     // laptop's Intel Haswell GPU, Mesa's Vulkan driver is incomplete and wgpu's
     // default (Vulkan) garbled all text. Set before any threads start.
@@ -276,6 +285,7 @@ struct App {
     welcome: welcome_ui::WelcomeUi,
     welcome_fullscreen: bool,
     invites: invite_ui::InviteWindow,
+    local_phone: local_server_ui::LocalPhoneModal,
     drive_action: Option<(String, DriveAction)>,
 }
 
@@ -285,7 +295,7 @@ impl App {
         let prefs = Prefs::load(&settings);
         let (note_tx, notes) = channel::<String>();
         let pusher = server_push::Pusher::start(settings.clone(), ctx.clone(), note_tx.clone());
-        let (config_dir, repaint) = (settings.config_dir.clone(), ctx.clone());
+        let (config_dir, repaint, note_notify) = (settings.config_dir.clone(), ctx.clone(), note_tx.clone());
         let notifier = Notifier::new(
             prefs.notify_phone,
             Duration::from_secs(prefs.notify_after_secs),
@@ -294,11 +304,31 @@ impl App {
                     Ok(phone) => format!("Phone notification sent to {phone}: {msg}"),
                     Err(e) => format!("Couldn't notify the phone: {e:#}"),
                 };
-                let _ = note_tx.send(note);
+                let _ = note_notify.send(note);
                 repaint.request_repaint();
             }),
         );
         let library = library_ui::LibraryUi::new(&settings, &ctx, hwnd);
+        // If connected to a co-located local server, ensure it is running in the background.
+        if prefs.server.is_local_loopback() && localbeat_core::local_server::exists(&settings) {
+            let s_bg = settings.clone();
+            let ctx_bg = ctx.clone();
+            let note_bg = note_tx.clone();
+            std::thread::spawn(move || {
+                let cfg = localbeat_core::local_server::load_config(&s_bg);
+                if !localbeat_engine::local_server::health_check(cfg.port) {
+                    match localbeat_engine::local_server::start(&s_bg, &cfg) {
+                        Ok(()) => {
+                            let _ = note_bg.send(format!("Local music server started on port {}", cfg.port));
+                        }
+                        Err(e) => {
+                            let _ = note_bg.send(format!("Could not start local music server: {e:#}"));
+                        }
+                    }
+                    ctx_bg.request_repaint();
+                }
+            });
+        }
         // A new install (no settings file yet) opens on the Welcome screen.
         let first_run = !Prefs::exists(&settings);
         theme::set_mode(&ctx, prefs.theme);
@@ -310,6 +340,7 @@ impl App {
             welcome: welcome_ui::WelcomeUi::new(),
             welcome_fullscreen: first_run,
             invites: invite_ui::InviteWindow::new(),
+            local_phone: local_server_ui::LocalPhoneModal::new(),
             ctx,
             settings,
             rx: None,
@@ -1163,6 +1194,18 @@ impl App {
                     self.start();
                 }
             }
+            welcome_ui::WelcomeEvent::LocalServerReady(cfg) => {
+                self.log(format!(
+                    "Local music server ready at http://127.0.0.1:{} (login: {})",
+                    cfg.port, cfg.studio_device
+                ));
+                self.welcome_fullscreen = false;
+                self.tab = Tab::Library;
+                self.library.rescan(ctx);
+                if self.prefs.is_admin() && !self.running {
+                    self.start();
+                }
+            }
             welcome_ui::WelcomeEvent::LocalOnly => {
                 self.welcome_fullscreen = false;
                 self.tab = Tab::Library;
@@ -1186,6 +1229,8 @@ impl App {
             self.handle_welcome_event(ev, ctx);
         }
         self.invites.show(ctx, &self.settings, &self.prefs);
+        self.local_phone.poll(&self.settings);
+        self.local_phone.show(ctx, &self.settings);
         for line in self.settings_page.poll(&self.settings, &mut self.prefs, ctx) {
             self.log(line);
         }
@@ -1194,6 +1239,17 @@ impl App {
         }
         if std::mem::take(&mut self.settings_page.open_admin_invites) {
             self.invites.open(&self.settings, &self.prefs, ctx);
+        }
+        if std::mem::take(&mut self.settings_page.open_local_phone_modal)
+            || std::mem::take(&mut self.server.open_local_phone_modal)
+        {
+            self.local_phone.open(&self.settings);
+        }
+        if std::mem::take(&mut self.settings_page.local_server_changed) {
+            self.library.rescan(ctx);
+            if self.prefs.is_admin() && !self.running {
+                self.start();
+            }
         }
         if std::mem::take(&mut self.settings_page.restart_wanted) {
             // A fresh start reads the new folders and the server's library.

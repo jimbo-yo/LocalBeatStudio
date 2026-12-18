@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 use localbeat_core::config::{Prefs, ServerPrefs, Settings};
+use localbeat_core::local_server;
 use localbeat_core::outbox::{self, Entry, Outbox, State};
 use localbeat_core::subsonic::Subsonic;
+use localbeat_engine::local_server as engine_local;
 use localbeat_engine::push;
 
 use crate::server_push::{Pusher, Status};
@@ -26,6 +28,10 @@ pub struct ServerTab {
     scanned_key: Option<KeyScan>,
     login_rx: Option<Receiver<Result<(), String>>>,
     login: Option<Result<(), String>>,
+    local_rx: Option<Receiver<Result<String, String>>>,
+    local_status: Option<engine_local::LocalServerStatus>,
+    local_message: Option<Result<String, String>>,
+    pub open_local_phone_modal: bool,
     message: Option<String>,
 }
 
@@ -39,6 +45,10 @@ impl ServerTab {
             scanned_key: None,
             login_rx: None,
             login: None,
+            local_rx: None,
+            local_status: None,
+            local_message: None,
+            open_local_phone_modal: false,
             message: None,
         }
     }
@@ -47,6 +57,7 @@ impl ServerTab {
     pub fn poll(&mut self, s: &Settings) {
         if self.loaded.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
             self.outbox = Outbox::load(s);
+            self.local_status = Some(engine_local::status(s));
             self.loaded = Some(Instant::now());
         }
         if let Some(rx) = &self.key_rx
@@ -60,6 +71,13 @@ impl ServerTab {
         {
             self.login = Some(r);
             self.login_rx = None;
+        }
+        if let Some(rx) = &self.local_rx
+            && let Ok(r) = rx.try_recv()
+        {
+            self.local_message = Some(r);
+            self.local_status = Some(engine_local::status(s));
+            self.local_rx = None;
         }
     }
 
@@ -81,6 +99,105 @@ impl ServerTab {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, s: &Settings, prefs: &mut Prefs, pusher: &Pusher) {
         let p = theme::pal(ui);
+        if prefs.server.is_local_loopback() {
+            let st = self.local_status.clone().unwrap_or_else(|| engine_local::status(s));
+            let ctx = ui.ctx().clone();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                theme::card(ui).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let color = if st.running { theme::OK } else { theme::WARN };
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 5.0, color);
+                        ui.label(
+                            RichText::new(if st.running {
+                                format!("Local music server running ({})", prefs.server.url)
+                            } else {
+                                "Local music server is stopped".into()
+                            })
+                            .font(theme::medium(15.0))
+                            .color(p.text),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Rips and imports are served directly from this computer's FLAC and Miscellaneous folders — no SSH push needed.",
+                        )
+                        .small()
+                        .color(p.dim),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let busy = self.local_rx.is_some();
+                        if ui
+                            .add_enabled_ui(!busy && st.running, |ui| {
+                                theme::button(ui, Some(theme::Icon::Refresh), "Rescan library now", theme::Kind::Primary)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            let sp = prefs.server.clone();
+                            let (tx, rx) = channel();
+                            self.local_rx = Some(rx);
+                            let ctx2 = ctx.clone();
+                            std::thread::spawn(move || {
+                                let res = match Subsonic::new(&sp) {
+                                    Some(sub) => push::scan(&sub).map(|()| "Library scan complete.".into()).map_err(|e| format!("{e:#}")),
+                                    None => Err("No local login configured.".into()),
+                                };
+                                let _ = tx.send(res);
+                                ctx2.request_repaint();
+                            });
+                        }
+                        if prefs.is_admin()
+                            && theme::button(ui, Some(theme::Icon::Phone), "Connect a phone (Wi-Fi QR)…", theme::Kind::Secondary).clicked()
+                        {
+                            self.open_local_phone_modal = true;
+                        }
+                        if !st.running
+                            && ui
+                                .add_enabled_ui(!busy, |ui| theme::button(ui, Some(theme::Icon::Server), "Start server", theme::Kind::Secondary))
+                                .inner
+                                .clicked()
+                        {
+                            let s2 = s.clone();
+                            let cfg = st.config.clone();
+                            let (tx, rx) = channel();
+                            self.local_rx = Some(rx);
+                            let ctx2 = ctx.clone();
+                            std::thread::spawn(move || {
+                                let res = engine_local::start(&s2, &cfg)
+                                    .map(|()| "Local server started.".into())
+                                    .map_err(|e| format!("{e:#}"));
+                                let _ = tx.send(res);
+                                ctx2.request_repaint();
+                            });
+                        }
+                    });
+                    if self.local_rx.is_some() {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Working…");
+                        });
+                    } else if let Some(msg) = &self.local_message {
+                        ui.add_space(6.0);
+                        match msg {
+                            Ok(m) => { ui.colored_label(theme::OK, m); }
+                            Err(e) => { ui.colored_label(theme::ERR, e); }
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("Server log: {}", local_server::log_path(s).display()))
+                            .small()
+                            .color(p.faint),
+                    );
+                });
+            });
+            return;
+        }
         let st = pusher.status();
         let pending: Vec<Entry> = self.outbox.albums.iter().filter(|e| e.pending()).cloned().collect();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {

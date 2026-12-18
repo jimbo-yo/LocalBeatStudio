@@ -377,6 +377,22 @@ fn in_catalogue(s: &Settings, sub: &Subsonic, album: &str) -> Result<Option<bool
 /// processes; albums a disc is being ripped into are left for next time.
 pub fn push_pending(s: &Settings, sp: &ServerPrefs, ev: &mut dyn FnMut(PushEvent)) -> Result<Summary> {
     let mut sum = Summary::default();
+    if sp.is_local_loopback() {
+        let Some(_lock) = lock::try_lock(&s.cache_dir, "server-push")? else {
+            sum.already_running = true;
+            return Ok(sum);
+        };
+        let pending: Vec<(String, String)> =
+            Outbox::load(s).albums.into_iter().filter(|e| e.pending()).map(|e| (e.album, e.added)).collect();
+        sum.waiting = pending.len();
+        if pending.is_empty() {
+            return Ok(sum);
+        }
+        // Co-located server reads the exact same folders directly; trigger a scan
+        // and mark waiting entries sent once ready.
+        finish(s, sp, &pending, &mut sum, ev)?;
+        return Ok(sum);
+    }
     if !sp.enabled() {
         bail!("no server set up (localbeat server set ...)");
     }

@@ -1,6 +1,7 @@
 ; LocalBeat Studio — Per-user Windows installer (Inno Setup 6)
 ;
-; Installs localbeat-studio.exe and localbeat.exe to:
+; Installs localbeat-studio.exe, localbeat.exe, and optionally
+; localbeat-server.exe to:
 ;   %LOCALAPPDATA%\Programs\LocalBeat Studio
 ; with zero UAC admin prompt, creates a Start Menu shortcut, adds the install
 ; folder to the user's PATH, and registers the `localbeat://` URI handler in
@@ -18,6 +19,7 @@
 #define AppURL "https://jimbo-yo.github.io/LocalBeat/"
 #define AppExeName "localbeat-studio.exe"
 #define CliExeName "localbeat.exe"
+#define ServerExeName "localbeat-server.exe"
 
 [Setup]
 AppId={{8E9B3C4D-2F6A-4B19-9D7E-1A5C8F3E6B20}
@@ -53,10 +55,16 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "addtopath"; Description: "Add the localbeat CLI to my user PATH"; GroupDescription: "Command line:"; Flags: checkedonce
+#ifdef ServerExe
+Name: "localserver"; Description: "Set up a LocalBeat music server on this computer (for single-machine use & home Wi-Fi)"; GroupDescription: "Music server:"; Flags: unchecked
+#endif
 
 [Files]
 Source: "..\..\target\release\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\{#CliExeName}"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef ServerExe
+Source: "{#ServerExe}"; DestDir: "{app}"; DestName: "{#ServerExeName}"; Flags: ignoreversion
+#endif
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -71,11 +79,15 @@ Root: HKCU; Subkey: "Software\Classes\localbeat\DefaultIcon"; ValueType: string;
 Root: HKCU; Subkey: "Software\Classes\localbeat\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""
 
 [Run]
+#ifdef ServerExe
+Filename: "{app}\{#CliExeName}"; Parameters: "server local setup --lan --autostart --start"; Tasks: localserver; Flags: runhidden waituntilterminated
+#endif
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 const
   EnvKey = 'Environment';
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
 
 function NeedsAddPath(Param: string): boolean;
 var
@@ -120,14 +132,32 @@ begin
   RegWriteExpandStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', NewPath);
 end;
 
+procedure StopLocalServerIfPresent();
+var
+  CliPath: string;
+  ResultCode: Integer;
+begin
+  CliPath := ExpandConstant('{app}\{#CliExeName}');
+  if FileExists(CliPath) then
+    Exec(CliPath, 'server local stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM {#ServerExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if CurStep = ssInstall then
+    StopLocalServerIfPresent();
   if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
     AddDirToUserPath(ExpandConstant('{app}'));
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
+  if CurUninstallStep = usUninstall then
+  begin
+    StopLocalServerIfPresent();
+    RegDeleteValue(HKEY_CURRENT_USER, RunKey, 'LocalBeatServer');
+  end;
   if CurUninstallStep = usPostUninstall then
     RemoveDirFromUserPath(ExpandConstant('{app}'));
 end;

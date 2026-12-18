@@ -7,8 +7,10 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::Subcommand;
 use localbeat_core::config::{Prefs, Settings};
+use localbeat_core::local_server;
 use localbeat_core::outbox::{self, Outbox, State};
 use localbeat_core::subsonic::Subsonic;
+use localbeat_engine::local_server as engine_local;
 use localbeat_engine::push::{self, PushEvent};
 
 #[derive(Subcommand)]
@@ -40,6 +42,51 @@ pub enum ServerAction {
     Check,
     /// Read the server's SSH host key and pin it (at home, once)
     Trust,
+    /// Manage the co-located LocalBeat server on this computer
+    Local {
+        #[command(subcommand)]
+        action: LocalAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum LocalAction {
+    /// Set up (or update) the co-located server and connect Studio to it
+    Setup {
+        #[arg(long, default_value_t = local_server::DEFAULT_PORT)]
+        port: u16,
+        /// Listen on all interfaces (0.0.0.0) so phones on home Wi-Fi can connect
+        #[arg(long)]
+        lan: bool,
+        /// Start the local server automatically when you sign in
+        #[arg(long)]
+        autostart: bool,
+        /// Start the local server immediately
+        #[arg(long)]
+        start: bool,
+    },
+    /// Start the co-located local server
+    Start,
+    /// Stop the co-located local server
+    Stop,
+    /// Restart the co-located local server
+    Restart,
+    /// Show status of the co-located local server
+    Status,
+    /// Create a home Wi-Fi login for a phone and print its localbeat://connect URI
+    AddDevice {
+        /// Device name (e.g. my-phone)
+        name: String,
+        /// Override LAN IP address used in the connect link
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// List logins configured on the co-located local server
+    Devices,
+    /// Remove a client login from the co-located local server
+    RemoveDevice {
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -73,8 +120,19 @@ pub fn server(action: Option<ServerAction>) -> Result<bool> {
         }
         Some(ServerAction::Check) => return check(&s, &prefs),
         Some(ServerAction::Trust) => return trust(&s, &prefs),
+        Some(ServerAction::Local { action }) => return local(&s, &mut prefs, action),
     }
     let sv = &prefs.server;
+    if sv.is_local_loopback() {
+        let st = engine_local::status(&s);
+        println!(
+            "Local music server: {} ({}, {})",
+            sv.url,
+            if st.running { "running" } else { "stopped" },
+            if st.config.lan_access { "home Wi-Fi enabled" } else { "this computer only" },
+        );
+        return Ok(true);
+    }
     if !sv.enabled() {
         println!("No server: rips stay on this computer.");
         println!("Set one: localbeat server set --host 192.168.1.10 --user musicuser --key ~/.ssh/localbeat-studio");
@@ -145,6 +203,93 @@ fn trust(s: &Settings, prefs: &Prefs) -> Result<bool> {
     push::save_host_key(s, &lines)?;
     println!("Pinned in {}.", push::known_hosts(s).display());
     Ok(true)
+}
+
+fn local(s: &Settings, prefs: &mut Prefs, action: LocalAction) -> Result<bool> {
+    match action {
+        LocalAction::Setup { port, lan, autostart, start } => {
+            let cfg = engine_local::setup_and_connect(s, prefs, Some(port), lan, autostart, start)?;
+            println!(
+                "Co-located server configured at http://127.0.0.1:{} (login: {}, owner: {}).",
+                cfg.port, cfg.studio_device, cfg.owner_user
+            );
+            if cfg.lan_access {
+                println!("Home Wi-Fi access enabled (0.0.0.0:{}).", cfg.port);
+            }
+            if cfg.autostart {
+                println!("Autostart at sign-in enabled.");
+            }
+            if start {
+                println!("Server is running.");
+            }
+            Ok(true)
+        }
+        LocalAction::Start => {
+            let cfg = local_server::load_config(s);
+            engine_local::start(s, &cfg)?;
+            println!("Local server started on http://127.0.0.1:{}", cfg.port);
+            Ok(true)
+        }
+        LocalAction::Stop => {
+            let cfg = local_server::load_config(s);
+            engine_local::stop(s, &cfg)?;
+            println!("Local server stopped.");
+            Ok(true)
+        }
+        LocalAction::Restart => {
+            let cfg = local_server::load_config(s);
+            engine_local::restart(s, &cfg)?;
+            println!("Local server restarted on http://127.0.0.1:{}", cfg.port);
+            Ok(true)
+        }
+        LocalAction::Status => {
+            let st = engine_local::status(s);
+            println!("configured: {}", st.configured);
+            println!(
+                "binary:     {}",
+                st.binary.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "not found".into())
+            );
+            println!("running:    {}", st.running);
+            println!("port:       {}", st.config.port);
+            println!("lan_access: {}", st.config.lan_access);
+            println!("autostart:  {}", st.config.autostart);
+            println!("owner_user: {}", st.config.owner_user);
+            Ok(st.running)
+        }
+        LocalAction::AddDevice { name, host } => {
+            let cfg = local_server::load_config(s);
+            let (dev, secret) = local_server::add_device(s, &cfg, &name)?;
+            let ip = host
+                .filter(|h| !h.trim().is_empty())
+                .or_else(engine_local::detect_lan_ip)
+                .unwrap_or_else(|| "127.0.0.1".into());
+            let uri = local_server::connect_uri(&ip, cfg.port, &dev, &secret);
+            println!("device: {dev}");
+            println!("owner:  {}", cfg.owner_user);
+            println!("uri:    {uri}");
+            if !cfg.lan_access {
+                println!("note: Home Wi-Fi access is currently off; enable with: localbeat server local setup --lan --start");
+            }
+            Ok(true)
+        }
+        LocalAction::Devices => {
+            let devices = local_server::list_devices(s);
+            if devices.is_empty() {
+                println!("No devices configured.");
+            } else {
+                for d in devices {
+                    println!("{d}");
+                }
+            }
+            Ok(true)
+        }
+        LocalAction::RemoveDevice { name } => {
+            let cfg = local_server::load_config(s);
+            local_server::remove_device(s, &cfg, &name)?;
+            println!("Removed {name}.");
+            Ok(true)
+        }
+    }
 }
 
 pub fn outbox(action: Option<OutboxAction>) -> Result<bool> {

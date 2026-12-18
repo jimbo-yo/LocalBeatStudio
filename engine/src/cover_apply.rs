@@ -106,6 +106,7 @@ pub fn apply_covers(
     if updates.is_empty() {
         return Ok(CoverApplyReport::default());
     }
+    let is_local_server = sp.is_local_loopback();
     let by_key: BTreeMap<&str, &localbeat_core::library::Album> = lib.albums.iter().map(|a| (a.key.as_str(), a)).collect();
 
     let mut report = CoverApplyReport::default();
@@ -119,7 +120,20 @@ pub fn apply_covers(
             continue;
         };
         let songs: Vec<&Song> = album.songs.iter().map(|&i| &lib.songs[i]).collect();
-        let t = targets_for(s, &songs);
+        let mut t = targets_for(s, &songs);
+        if is_local_server {
+            for rel in &t.server_paths {
+                if let Some(p) = retag::resolve_local_server_path(s, rel) {
+                    if let Some(dir) = p.parent() {
+                        t.local_dirs.insert(dir.to_path_buf());
+                    }
+                    if !t.local_files.contains(&p) {
+                        t.local_files.push(p);
+                    }
+                }
+            }
+            t.server_paths.clear();
+        }
         if t.local_files.is_empty() && t.server_paths.is_empty() {
             report.notes.push(format!("{} — {}: no writable files found", album.artist, album.title));
             continue;
@@ -131,7 +145,7 @@ pub fn apply_covers(
             ));
             continue;
         }
-        if !t.server_paths.is_empty() && sp.enabled() {
+        if !t.server_paths.is_empty() && sp.enabled() && !is_local_server {
             let b64 = cover_finder::encode_base64(&u.data);
             server_lines.push(
                 json!({
@@ -202,6 +216,14 @@ pub fn apply_covers(
 
     if !touched_local.is_empty() {
         localbeat_core::library::invalidate_cache(s, &touched_local);
+        if is_local_server
+            && let Some((sub, _)) = localbeat_core::server_library::client(s)
+            && let Err(e) = push::scan(&sub)
+        {
+            report.notes.push(format!(
+                "local server scan: {e:#} (changes will appear within 10 minutes)"
+            ));
+        }
     }
 
     // Invalidate Studio's thumbnail cache for applied albums.

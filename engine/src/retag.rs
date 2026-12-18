@@ -92,6 +92,21 @@ fn rel_to(path: &Path, root: &Path) -> Option<String> {
     (!parts.is_empty() && !parts.iter().any(|p| p == ".." || p == ".")).then(|| parts.join("/"))
 }
 
+pub(crate) fn resolve_local_server_path(s: &Settings, rel: &str) -> Option<PathBuf> {
+    for root in [&s.flac_dir, &s.misc_dir] {
+        let mut p = root.clone();
+        for seg in rel.split('/') {
+            if !seg.is_empty() && seg != "." && seg != ".." {
+                p.push(seg);
+            }
+        }
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 /// Resolves the writable local path and server-relative path for a library song.
 pub fn song_targets(s: &Settings, x: &Song) -> (Option<PathBuf>, Option<String>) {
     match x.origin {
@@ -174,12 +189,20 @@ pub fn apply_song_writes(
         return Ok(ApplyReport::default());
     }
 
+    let is_local_server = sp.is_local_loopback();
     let mut report = ApplyReport::default();
     let mut eligible: Vec<&AlbumTagWrite> = Vec::new();
 
     for w in writes {
-        let has_local = w.songs.iter().any(|x| x.local_path.is_some());
-        let has_server = w.songs.iter().any(|x| x.server_path.is_some());
+        let has_local = w.songs.iter().any(|x| {
+            x.local_path.is_some()
+                || (is_local_server
+                    && x.server_path
+                        .as_deref()
+                        .and_then(|rel| resolve_local_server_path(s, rel))
+                        .is_some())
+        });
+        let has_server = !is_local_server && w.songs.iter().any(|x| x.server_path.is_some());
         if !has_local && !has_server {
             report.notes.push(format!(
                 "{} — {}: no writable files found",
@@ -202,7 +225,7 @@ pub fn apply_song_writes(
 
     // Server first (like `remove.rs`): if we're away from home and an album only
     // lives on the server, fail cleanly before touching local copies.
-    if sp.enabled() {
+    if sp.enabled() && !is_local_server {
         let server_items: Vec<(&AlbumTagWrite, &str, &SongTagWrite)> = eligible
             .iter()
             .flat_map(|w| {
@@ -246,12 +269,17 @@ pub fn apply_song_writes(
         }
     }
 
-    // Local files (offline users, or local copies alongside the server).
+    // Local files (offline users, co-located server, or local copies alongside the server).
     let mut touched_local: Vec<PathBuf> = Vec::new();
     for w in eligible {
         let mut local_ok = false;
         for sw in &w.songs {
-            let Some(file) = &sw.local_path else { continue };
+            let resolved = sw.local_path.clone().or_else(|| {
+                is_local_server
+                    .then(|| sw.server_path.as_deref().and_then(|rel| resolve_local_server_path(s, rel)))
+                    .flatten()
+            });
+            let Some(file) = resolved.as_ref() else { continue };
             match ai_enrich::write_song_tags_to_file(file, &sw.new_tags) {
                 Ok(old) => {
                     report.local_updated += 1;
@@ -280,6 +308,14 @@ pub fn apply_song_writes(
 
     if !touched_local.is_empty() {
         localbeat_core::library::invalidate_cache(s, &touched_local);
+        if is_local_server
+            && let Some((sub, _)) = localbeat_core::server_library::client(s)
+            && let Err(e) = push::scan(&sub)
+        {
+            report.notes.push(format!(
+                "local server scan: {e:#} (changes will appear within 10 minutes)"
+            ));
+        }
     }
 
     // Save undo backups (keeping the earliest backup if an album is re-enriched).
@@ -388,7 +424,29 @@ pub fn undo_album(s: &Settings, sp: &ServerPrefs, album_id: &str) -> Result<Stri
         localbeat_core::library::invalidate_cache(s, &touched);
     }
     let mut server_n = 0usize;
-    if sp.enabled() {
+    if sp.is_local_loopback() {
+        let mut local_restored = Vec::new();
+        for (rel, old) in &rec.server {
+            if let Some(p) = resolve_local_server_path(s, rel) {
+                ai_enrich::write_song_tags_to_file(&p, old)?;
+                local_restored.push(p);
+                local_n += 1;
+            }
+        }
+        for rel in &rec.server_paths {
+            if let Some(p) = resolve_local_server_path(s, rel) {
+                ai_enrich::write_song_tags_to_file(&p, &rec.server_old)?;
+                local_restored.push(p);
+                local_n += 1;
+            }
+        }
+        if !local_restored.is_empty() {
+            localbeat_core::library::invalidate_cache(s, &local_restored);
+            if let Some((sub, _)) = localbeat_core::server_library::client(s) {
+                let _ = push::scan(&sub);
+            }
+        }
+    } else if sp.enabled() {
         let lines: Vec<String> = if !rec.server.is_empty() {
             build_server_lines(rec.server.iter().map(|(rel, old)| (rel.as_str(), old)))
         } else if !rec.server_paths.is_empty() {

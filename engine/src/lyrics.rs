@@ -18,7 +18,7 @@ use localbeat_core::lyrics::{self, Found, InFile, Query, State};
 use serde_json::json;
 
 use crate::push;
-use crate::retag::{self, send_server_retag};
+use crate::retag::{self, resolve_local_server_path, send_server_retag};
 
 /// Server writes are sent in batches of this many songs.
 const SERVER_BATCH: usize = 25;
@@ -77,8 +77,14 @@ struct Target {
     server: Option<String>,
 }
 
-fn target(s: &Settings, _sp: &ServerPrefs, song: &Song) -> Option<Target> {
-    let (local, server) = retag::song_targets(s, song);
+fn target(s: &Settings, sp: &ServerPrefs, song: &Song) -> Option<Target> {
+    let (mut local, server) = retag::song_targets(s, song);
+    let loopback = sp.is_local_loopback();
+    if local.is_none() && loopback {
+        local = server.as_deref().and_then(|rel| resolve_local_server_path(s, rel));
+    }
+    // A server on this computer is the local file itself.
+    let server = if loopback { None } else { server };
     let key = lyrics::song_key(local.as_deref(), server.as_deref())?;
     Some(Target { key, local, server })
 }

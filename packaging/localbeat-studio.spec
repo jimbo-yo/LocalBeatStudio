@@ -33,9 +33,11 @@ Recommends:     openssh-clients
 # The phone over USB or wireless debugging; URI handler registration.
 Recommends:     android-tools
 Recommends:     xdg-utils
-# Wi-Fi to the phone (KDE Connect's mount), and the Apple SuperDrive's wake-up.
+# Wi-Fi to the phone (KDE Connect's mount), the Apple SuperDrive's wake-up,
+# and optional co-located local music server binary if packaged separately.
 Suggests:       kde-connect
 Suggests:       sg3_utils
+Suggests:       localbeat-server
 
 %description
 LocalBeat Studio rips CDs to verified FLAC (AccurateRip, CUETools DB repair),

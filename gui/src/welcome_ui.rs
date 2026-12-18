@@ -11,7 +11,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use eframe::egui::{self, RichText};
 use localbeat_core::config::{Prefs, Settings};
 use localbeat_core::join::{self, Invite, Role};
+use localbeat_core::local_server::LocalServerConfig;
 use localbeat_engine::join::{self as engine_join, ClaimOutcome};
+use localbeat_engine::local_server as engine_local;
 
 use crate::theme;
 
@@ -19,6 +21,8 @@ pub enum WelcomeEvent {
     /// Invite claimed and saved to disk; `prefs` is updated and ready for live
     /// library reload (no restart needed).
     Claimed(ClaimOutcome),
+    /// Co-located local server started and connected as Admin.
+    LocalServerReady(LocalServerConfig),
     /// User chose "Use without a server" (local-only mode saved).
     LocalOnly,
     /// Modal dismissed without changes.
@@ -27,6 +31,7 @@ pub enum WelcomeEvent {
 
 enum Msg {
     Claimed(Result<(ClaimOutcome, Prefs), String>),
+    LocalServer(Result<(LocalServerConfig, Prefs), String>),
 }
 
 pub struct WelcomeUi {
@@ -34,7 +39,12 @@ pub struct WelcomeUi {
     rx: Receiver<Msg>,
     input: String,
     busy: bool,
+    busy_local: bool,
     error: Option<String>,
+    local_error: Option<String>,
+    has_local_server: bool,
+    lan_access: bool,
+    autostart: bool,
     /// Set when the user is already joined and needs to confirm replacing.
     confirm_replace: Option<String>,
     /// True when shown as a modal over an existing session rather than the
@@ -50,7 +60,12 @@ impl WelcomeUi {
             rx,
             input: String::new(),
             busy: false,
+            busy_local: false,
             error: None,
+            local_error: None,
+            has_local_server: engine_local::find_server_binary().is_some(),
+            lan_access: true,
+            autostart: true,
             confirm_replace: None,
             modal_open: false,
         }
@@ -78,6 +93,7 @@ impl WelcomeUi {
 
     fn start_claim(&mut self, s: &Settings, prefs: &Prefs, ctx: &egui::Context, text: String) {
         self.busy = true;
+        self.busy_local = false;
         self.error = None;
         self.confirm_replace = None;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
@@ -91,6 +107,22 @@ impl WelcomeUi {
         });
     }
 
+    fn start_local_server(&mut self, s: &Settings, prefs: &Prefs, ctx: &egui::Context) {
+        self.busy = true;
+        self.busy_local = true;
+        self.local_error = None;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        let (s, mut prefs) = (s.clone(), prefs.clone());
+        let (lan, auto) = (self.lan_access, self.autostart);
+        std::thread::spawn(move || {
+            let res = engine_local::setup_and_connect(&s, &mut prefs, None, lan, auto, true)
+                .map(|cfg| (cfg, prefs))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::LocalServer(res));
+            ctx.request_repaint();
+        });
+    }
+
     /// Polls background claim completion.
     pub fn poll(&mut self, prefs: &mut Prefs) -> Option<WelcomeEvent> {
         let mut event = None;
@@ -98,6 +130,7 @@ impl WelcomeUi {
             match msg {
                 Msg::Claimed(Ok((outcome, new_prefs))) => {
                     self.busy = false;
+                    self.busy_local = false;
                     self.input.clear();
                     self.error = None;
                     self.confirm_replace = None;
@@ -107,7 +140,21 @@ impl WelcomeUi {
                 }
                 Msg::Claimed(Err(e)) => {
                     self.busy = false;
+                    self.busy_local = false;
                     self.error = Some(e);
+                }
+                Msg::LocalServer(Ok((cfg, new_prefs))) => {
+                    self.busy = false;
+                    self.busy_local = false;
+                    self.local_error = None;
+                    self.modal_open = false;
+                    *prefs = new_prefs;
+                    event = Some(WelcomeEvent::LocalServerReady(cfg));
+                }
+                Msg::LocalServer(Err(e)) => {
+                    self.busy = false;
+                    self.busy_local = false;
+                    self.local_error = Some(e);
                 }
             }
         }
@@ -149,6 +196,48 @@ impl WelcomeUi {
                                 out = Some(ev);
                             }
                         });
+
+                    if self.has_local_server && !self.busy {
+                        ui.add_space(14.0);
+                        let ctx = ui.ctx().clone();
+                        egui::Frame::new()
+                            .fill(p.card)
+                            .stroke(egui::Stroke::new(1.0, p.line))
+                            .corner_radius(egui::CornerRadius::same(12))
+                            .inner_margin(egui::Margin::same(20))
+                            .show(ui, |ui| {
+                                ui.set_width(520.0);
+                                ui.label(
+                                    RichText::new("Or start a music server on this computer")
+                                        .font(theme::medium(15.0))
+                                        .color(p.text),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("Don't have a separate server yet? Run one right here so you can manage playlists, play from your phone on home Wi-Fi, and upgrade to a dedicated server later.")
+                                        .small()
+                                        .color(p.dim),
+                                );
+                                ui.add_space(8.0);
+                                ui.checkbox(&mut self.autostart, "Start automatically when I sign in");
+                                ui.checkbox(&mut self.lan_access, "Allow phones on my home Wi-Fi");
+                                if let Some(err) = &self.local_error {
+                                    ui.add_space(4.0);
+                                    ui.colored_label(theme::ERR, err);
+                                }
+                                ui.add_space(8.0);
+                                if theme::button(
+                                    ui,
+                                    Some(theme::Icon::Server),
+                                    "Set up local server",
+                                    theme::Kind::Secondary,
+                                )
+                                .clicked()
+                                {
+                                    self.start_local_server(s, prefs, &ctx);
+                                }
+                            });
+                    }
 
                     ui.add_space(18.0);
                     if !self.busy {
@@ -232,14 +321,20 @@ impl WelcomeUi {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.add_space(6.0);
-                ui.label(RichText::new("Connecting to your music server…").color(p.text));
+                let msg = if self.busy_local {
+                    "Setting up your local music server…"
+                } else {
+                    "Connecting to your music server…"
+                };
+                ui.label(RichText::new(msg).color(p.text));
             });
             ui.add_space(6.0);
-            ui.label(
-                RichText::new("Setting up your built-in WireGuard tunnel and loading your library.")
-                    .small()
-                    .color(p.dim),
-            );
+            let sub = if self.busy_local {
+                "Starting localbeat-server on this computer and loading your library."
+            } else {
+                "Setting up your built-in WireGuard tunnel and loading your library."
+            };
+            ui.label(RichText::new(sub).small().color(p.dim));
             return None;
         }
 

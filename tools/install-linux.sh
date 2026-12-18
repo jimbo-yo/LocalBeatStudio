@@ -10,6 +10,10 @@ ICONS="$HOME/.local/share/icons/hicolor"
 mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" "$ICONS/scalable/apps" "$ICONS/256x256/apps"
 # install replaces the files (new inodes), so a running copy isn't disturbed.
 install -m 755 target/release/localbeat target/release/localbeat-studio "$HOME/.local/bin/"
+if [ -f ../LocalBeatServer/server/Cargo.toml ]; then
+    cargo build --release --manifest-path ../LocalBeatServer/server/Cargo.toml
+    install -m 755 ../LocalBeatServer/server/target/release/localbeat-server "$HOME/.local/bin/"
+fi
 # The LocalBeat mark (same as the phone app's icon).
 install -m 644 gui/assets/localbeat.svg "$ICONS/scalable/apps/localbeat-studio.svg"
 install -m 644 gui/assets/localbeat-256.png "$ICONS/256x256/apps/localbeat-studio.png"
