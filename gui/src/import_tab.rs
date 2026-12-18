@@ -210,7 +210,13 @@ impl ImportTab {
                 let _ = tx.send(Msg::Progress(id, done, total, file.to_string()));
                 ctx.request_repaint();
             };
-            let r = import::import(&s, &plan, cover.as_deref(), &progress).map_err(|e| format!("{e:#}"));
+            let total_files = plan.files.len();
+            let lyrics = |files: &[std::path::PathBuf]| {
+                let _ = tx.send(Msg::Progress(id, total_files, total_files, "Finding lyrics".into()));
+                ctx.request_repaint();
+                localbeat_engine::lyrics::for_new_files(&s, files)
+            };
+            let r = import::import(&s, &plan, cover.as_deref(), &progress, &lyrics).map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Imported(id, r));
             ctx.request_repaint();
         });
@@ -320,6 +326,9 @@ impl ImportTab {
                                 }
                                 if !rep.failed.is_empty() {
                                     l.push_str(&format!(", {} failed ({})", rep.failed.len(), rep.failed[0].1));
+                                }
+                                if let Some(l) = &rep.after_write {
+                                    lines.push(format!("{artist} – {album}: {l}"));
                                 }
                                 if rep.queued.is_some() {
                                     l.push_str("; queued for the server");

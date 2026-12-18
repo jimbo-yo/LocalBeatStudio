@@ -24,6 +24,7 @@ mod ai_enrich_tab;
 mod ambient_tab;
 mod cover_cache;
 mod cover_tab;
+mod lyrics_ui;
 mod import_tab;
 mod invite_ui;
 mod library_ui;
@@ -259,6 +260,8 @@ struct App {
     ambient: ambient_tab::AmbientTab,
     covers: cover_tab::CoverTab,
     review: review_tab::ReviewTab,
+    /// Review tags' Find lyrics (whole library).
+    lyrics_batch: lyrics_ui::LyricsBatch,
     import: import_tab::ImportTab,
     repairs: repairs_tab::RepairsTab,
     /// Running Ejects: drive (None = every idle drive) and the result.
@@ -334,6 +337,7 @@ impl App {
             ambient: ambient_tab::AmbientTab::new(),
             covers: cover_tab::CoverTab::new(),
             review: review_tab::ReviewTab::new(),
+            lyrics_batch: Default::default(),
             import: import_tab::ImportTab::new(),
             repairs: repairs_tab::RepairsTab::new(),
             eject: Vec::new(),
@@ -1414,9 +1418,12 @@ impl App {
         }
         if self.tab == Tab::Review {
             let mut lines = Vec::new();
+            let lib = self.library.lib.clone();
             egui::CentralPanel::default().frame(page).show(ui, |ui| {
                 theme::page_header(ui, "Review tags", "Albums the tagger wasn't sure about: accept a match or leave them as they are", |_| {});
-                lines = self.review.ui(ui, &self.settings);
+                lines = self.lyrics_batch.ui(ui, &self.settings, lib.as_ref());
+                ui.add_space(12.0);
+                lines.extend(self.review.ui(ui, &self.settings));
             });
             for l in lines {
                 self.log(l);

@@ -3,6 +3,7 @@ mod cover_cmd;
 mod repair_cmd;
 mod ctdb_cmd;
 mod library_cmd;
+mod lyrics_cmd;
 mod play_cmd;
 mod drive_cmds;
 mod rip_cmd;
@@ -142,6 +143,16 @@ enum Command {
         /// Save your AcoustID application key (https://acoustid.org/new-application)
         #[arg(long)]
         acoustid_key: Option<String>,
+    },
+    /// Find lyrics on LRCLIB for FLAC songs and write them into the files
+    /// (here and on the server); resumable, Ctrl+C any time
+    Lyrics {
+        /// Only songs whose artist, album or title contain all of these (default: all)
+        filters: Vec<String>,
+        /// Ask again even songs looked up recently or found instrumental
+        /// (lyrics already in a file are still never replaced)
+        #[arg(long)]
+        force: bool,
     },
     /// AI-assisted genre, subgenre and mood enrichment (export prompt, import
     /// JSON, review/follow-up, apply tags to files and server)
@@ -312,6 +323,7 @@ fn main() -> ExitCode {
         Command::Enrich { patterns, dry_run, limit, retry, undo, sound, acoustid_key } => {
             enrich_cmd::enrich(enrich_cmd::EnrichArgs { patterns, dry_run, limit, retry, undo, sound, acoustid_key })
         }
+        Command::Lyrics { filters, force } => lyrics_cmd::run(filters, force),
         Command::AiEnrich { action } => ai_enrich_cmd::run(action),
         Command::Covers { action } => cover_cmd::run(action),
         Command::Fingerprint { file } => (|| -> anyhow::Result<bool> {

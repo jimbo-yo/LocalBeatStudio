@@ -65,7 +65,8 @@ Cargo workspace at the repo root (edition 2024):
   matching "Artist - Title" lists to library songs (`song_match.rs`), importing music not ripped
   here (`import.rs`: group by tags, MusicBrainz/AcoustID proposals, lossless → FLAC (any rate/depth,
   `flac_encode::write_flac_pcm`), lossy → Miscellaneous as is, queued in the outbox), the server's albums in the
-  library + song cache (`server_library.rs`), naming, locks, HTTP (1
+  library + song cache (`server_library.rs`), lyrics from LRCLIB (`lyrics.rs`:
+  lookup, LYRICS read/write, state; docs/adr/0002-lyrics.md), naming, locks, HTTP (1
   req/s, 503 retries)
 - `platform/` (`localbeat-platform`): CD drives (`drive.rs`, `linux.rs`,
   `windows.rs`; reads via cd-da-reader), phone control over adb (`phone.rs`: `control_call`, `adb_pair`, `adb_connect`), phone notifications (`phone_notify.rs`), the WireGuard tunnel (`tunnel.rs`)
@@ -152,7 +153,7 @@ Cargo workspace at the repo root (edition 2024):
     console window flashing up from the GUI)
 - Screenshots / layout work without a disc: `LOCALBEAT_DEMO=1` (also `phone`,
   `review`, `import`, `sr2`, `choice`, `alert`, `repairs`, `playlists`, `playlist`,
-  `now`, `now-details`, `now-viz`, `stage`, `stage-particles`,
+  `now`, `now-details`, `now-viz`, `now-lyrics`, `stage`, `stage-particles`,
   `stage-liquid`)
 - Build quirks:
   - Fedora: `.cargo/config.toml` points `CMAKE_x86_64_unknown_linux_gnu` at
@@ -206,7 +207,8 @@ app reads it: rename only together with that repo).
 - Picard tag names: ALBUMARTIST, TRACKTOTAL, DISCTOTAL, RELEASETYPE,
   MUSICBRAINZ_*, MUSICBRAINZ_DISCID, CDTOC, ISRC; ORIGINALDATE/ORIGINALYEAR
   (DATE is the CD's own release); up to 3 GENRE values (release group's by
-  votes, else the artist's). Older whipper/cyanrip rips use lowercase keys:
+  votes, else the artist's). LYRICS: LRC text when synced, else plain, from
+  LRCLIB, FLAC only, never overwriting lyrics already there (`docs/adr/0002-lyrics.md`). Older whipper/cyanrip rips use lowercase keys:
   compare keys case-insensitively
 - Phone: Opus 160 kbps (lossy sources at min(160, own bitrate), ≥ 64), tags +
   cover copied, REPLAYGAIN_*/R128_* dropped (opusenc made them a bogus +99.6 dB

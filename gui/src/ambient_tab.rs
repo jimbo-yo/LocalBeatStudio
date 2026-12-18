@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText, Stroke};
@@ -12,6 +12,7 @@ use localbeat_ambient::{
     remove_soundfont,
 };
 use localbeat_core::config::{Prefs, Settings};
+use localbeat_core::subsonic::{ServerAmbientMix, ServerSoundFontPack, Subsonic};
 use localbeat_player::{LiveSource, Player, State};
 
 use crate::theme::{self, Icon, Kind};
@@ -58,6 +59,51 @@ fn sf_label(path: &Path) -> String {
         .unwrap_or_else(|| "SoundFont".into())
 }
 
+enum SyncOutcome {
+    Fetched {
+        packs: Vec<ServerSoundFontPack>,
+        mix: Option<ServerAmbientMix>,
+        pull_mix: bool,
+        downloaded: Vec<PathBuf>,
+        notice: Option<String>,
+    },
+    MixSaved {
+        mix: ServerAmbientMix,
+        notice: Option<String>,
+    },
+    PackDeleted {
+        packs: Vec<ServerSoundFontPack>,
+        notice: String,
+    },
+    Error(String),
+}
+
+enum SyncTask {
+    FetchOnly { pull_mix: bool },
+    FullSync {
+        local_files: Vec<PathBuf>,
+        local_mix: ServerAmbientMix,
+        dest_dir: PathBuf,
+        pull_mix: bool,
+    },
+    UploadAndPush {
+        files: Vec<PathBuf>,
+        mix: Option<ServerAmbientMix>,
+    },
+    DownloadOne {
+        name: String,
+        dest_dir: PathBuf,
+    },
+    PushMix(ServerAmbientMix),
+    DeletePack(String),
+}
+
+fn server_configured(prefs: &Prefs) -> bool {
+    !prefs.server.url.trim().is_empty()
+        && !prefs.server.login.trim().is_empty()
+        && !prefs.server.secret.is_empty()
+}
+
 pub struct AmbientTab {
     controller: AmbientController,
     genre: Genre,
@@ -71,6 +117,12 @@ pub struct AmbientTab {
     active_sf_path: Option<PathBuf>,
     instrument_paths: [Option<PathBuf>; Instrument::COUNT],
     pending_remove: Option<PathBuf>,
+    remove_from_server: bool,
+    server_packs: Vec<ServerSoundFontPack>,
+    server_mix: Option<ServerAmbientMix>,
+    sync_busy: bool,
+    sync_rx: Option<mpsc::Receiver<SyncOutcome>>,
+    pending_mix_push: bool,
     last_scan: Option<Instant>,
     pub open_visualizer: bool,
 }
@@ -92,6 +144,12 @@ impl AmbientTab {
             active_sf_path: None,
             instrument_paths: std::array::from_fn(|_| None),
             pending_remove: None,
+            remove_from_server: false,
+            server_packs: Vec::new(),
+            server_mix: None,
+            sync_busy: false,
+            sync_rx: None,
+            pending_mix_push: false,
             last_scan: None,
             open_visualizer: false,
         }
@@ -178,8 +236,309 @@ impl AmbientTab {
                     self.controller.set_instrument_preset(inst, Some((bank, patch)));
                 }
             }
+            if server_configured(prefs) {
+                let task = if prefs.ambient_auto_sync {
+                    SyncTask::FullSync {
+                        local_files: self.discovered.clone(),
+                        local_mix: Self::build_mix(prefs),
+                        dest_dir: settings.cache_dir.join("soundfonts"),
+                        pull_mix: true,
+                    }
+                } else {
+                    SyncTask::FetchOnly { pull_mix: false }
+                };
+                self.spawn_sync(None, prefs, task);
+            }
         } else if self.last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
             self.refresh_discovered(settings);
+        }
+    }
+
+    fn build_mix(prefs: &Prefs) -> ServerAmbientMix {
+        ServerAmbientMix {
+            default_sound_font: prefs
+                .ambient_soundfont
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned()),
+            routes: prefs
+                .ambient_instruments
+                .iter()
+                .map(|(k, v)| {
+                    let clean = if v == "builtin" {
+                        "builtin".to_string()
+                    } else {
+                        Path::new(v)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| v.clone())
+                    };
+                    (k.clone(), clean)
+                })
+                .collect(),
+            presets: prefs.ambient_presets.clone(),
+            changed: 0,
+        }
+    }
+
+    fn find_local_pack(&self, file_name: &str) -> Option<PathBuf> {
+        self.discovered
+            .iter()
+            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(file_name))
+            .cloned()
+    }
+
+    fn apply_server_mix(&mut self, mix: &ServerAmbientMix, settings: &Settings, prefs: &mut Prefs) {
+        self.controller.clear_soundfont();
+        self.instrument_paths = std::array::from_fn(|_| None);
+        self.active_sf_path = None;
+        prefs.ambient_soundfont = None;
+        prefs.ambient_instruments.clear();
+        prefs.ambient_presets.clear();
+
+        if let Some(ref def_name) = mix.default_sound_font
+            && let Some(path) = self.find_local_pack(def_name)
+            && self.controller.load_soundfont(&path).is_ok()
+        {
+            self.use_soundfont = true;
+            self.active_sf_path = Some(path.clone());
+            self.controller.set_use_soundfont(true);
+            prefs.ambient_soundfont = Some(path);
+        }
+        self.ensure_gm_fallback_preloaded();
+
+        for (k, v) in &mix.routes {
+            let Some(inst) = Instrument::from_key(k) else { continue };
+            if v == "builtin" {
+                self.controller.set_instrument_route(inst, InstrumentRoute::Builtin);
+                prefs.ambient_instruments.insert(k.clone(), "builtin".into());
+            } else if let Some(path) = self.find_local_pack(v)
+                && let Ok(key) = self.controller.preload_soundfont(&path)
+            {
+                self.controller.set_instrument_route(inst, InstrumentRoute::SoundFont(key));
+                self.instrument_paths[inst as usize] = Some(path.clone());
+                prefs.ambient_instruments.insert(k.clone(), path.display().to_string());
+            }
+        }
+        for (k, &[bank, patch]) in &mix.presets {
+            if let Some(inst) = Instrument::from_key(k) {
+                self.controller.set_instrument_preset(inst, Some((bank, patch)));
+                prefs.ambient_presets.insert(k.clone(), [bank, patch]);
+            }
+        }
+        let _ = prefs.save(settings);
+    }
+
+    fn maybe_auto_push_mix(&mut self, prefs: &Prefs) {
+        if !prefs.ambient_auto_sync || !server_configured(prefs) {
+            return;
+        }
+        if self.sync_busy {
+            self.pending_mix_push = true;
+        } else {
+            self.spawn_sync(None, prefs, SyncTask::PushMix(Self::build_mix(prefs)));
+        }
+    }
+
+    fn spawn_sync(&mut self, ctx: Option<egui::Context>, prefs: &Prefs, task: SyncTask) {
+        let server_prefs = prefs.server.clone();
+        let (tx, rx) = mpsc::channel();
+        self.sync_busy = true;
+        self.sync_rx = Some(rx);
+        std::thread::spawn(move || {
+            let outcome = Self::run_sync_task(&server_prefs, task);
+            let _ = tx.send(outcome);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+    }
+
+    fn run_sync_task(server_prefs: &localbeat_core::config::ServerPrefs, task: SyncTask) -> SyncOutcome {
+        let Some(sv) = Subsonic::new(server_prefs) else {
+            return SyncOutcome::Error("Music server isn't configured".into());
+        };
+        let download_one = |name: &str, dest_dir: &Path| -> anyhow::Result<PathBuf> {
+            std::fs::create_dir_all(dest_dir)?;
+            let part = dest_dir.join(format!("{name}.part"));
+            let dest = dest_dir.join(name);
+            let mut reader = sv.download_soundfont(name)?;
+            {
+                let mut f = std::fs::File::create(&part)?;
+                std::io::copy(&mut reader, &mut f)?;
+                f.sync_all()?;
+            }
+            inspect_soundfont_file(&part)?;
+            std::fs::rename(&part, &dest)?;
+            Ok(dest)
+        };
+        match task {
+            SyncTask::FetchOnly { pull_mix } => match sv.soundfonts() {
+                Ok(sf) => SyncOutcome::Fetched {
+                    packs: sf.packs,
+                    mix: sf.mix,
+                    pull_mix,
+                    downloaded: Vec::new(),
+                    notice: pull_mix.then(|| "Pulled SoundFont mix from server".into()),
+                },
+                Err(e) => SyncOutcome::Error(format!("Couldn't reach server SoundFonts: {e:#}")),
+            },
+            SyncTask::FullSync { local_files, local_mix, dest_dir, pull_mix } => {
+                let sf = match sv.soundfonts() {
+                    Ok(sf) => sf,
+                    Err(e) => return SyncOutcome::Error(format!("Sync failed: {e:#}")),
+                };
+                let mut packs = sf.packs;
+                let mut uploaded_count = 0usize;
+                for local in &local_files {
+                    let Some(fname) = local.file_name().and_then(|n| n.to_str()) else { continue };
+                    if !packs.iter().any(|p| p.name == fname) {
+                        match sv.upload_soundfont(fname, local) {
+                            Ok(info) => {
+                                packs.push(info);
+                                uploaded_count += 1;
+                            }
+                            Err(e) => return SyncOutcome::Error(format!("Upload {fname} failed: {e:#}")),
+                        }
+                    }
+                }
+                let mut downloaded = Vec::new();
+                for pack in &packs {
+                    let has_local = local_files
+                        .iter()
+                        .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(pack.name.as_str()));
+                    if !has_local {
+                        match download_one(&pack.name, &dest_dir) {
+                            Ok(path) => downloaded.push(path),
+                            Err(e) => return SyncOutcome::Error(format!("Download {} failed: {e:#}", pack.name)),
+                        }
+                    }
+                }
+                let mut mix = sf.mix;
+                if mix.is_none()
+                    && (local_mix.default_sound_font.is_some()
+                        || !local_mix.routes.is_empty()
+                        || !local_mix.presets.is_empty())
+                    && let Ok(saved) = sv.save_ambient_mix(&local_mix)
+                {
+                    mix = Some(saved);
+                }
+                let msg = match (uploaded_count, downloaded.len()) {
+                    (0, 0) => Some("SoundFonts synced with server".into()),
+                    (u, d) => Some(format!("Synced with server ({u} uploaded, {d} downloaded)")),
+                };
+                SyncOutcome::Fetched {
+                    packs,
+                    mix,
+                    pull_mix,
+                    downloaded,
+                    notice: msg,
+                }
+            }
+            SyncTask::UploadAndPush { files, mix } => {
+                let mut uploaded = 0usize;
+                for p in files {
+                    let Some(fname) = p.file_name().and_then(|n| n.to_str()) else { continue };
+                    if let Err(e) = sv.upload_soundfont(fname, &p) {
+                        return SyncOutcome::Error(format!("Auto-upload {fname} failed: {e:#}"));
+                    }
+                    uploaded += 1;
+                }
+                if let Some(m) = mix
+                    && let Err(e) = sv.save_ambient_mix(&m)
+                {
+                    return SyncOutcome::Error(format!("Saving server mix failed: {e:#}"));
+                }
+                match sv.soundfonts() {
+                    Ok(sf) => SyncOutcome::Fetched {
+                        packs: sf.packs,
+                        mix: sf.mix,
+                        pull_mix: false,
+                        downloaded: Vec::new(),
+                        notice: (uploaded > 0).then(|| format!("Uploaded {uploaded} SoundFont(s) to server")),
+                    },
+                    Err(e) => SyncOutcome::Error(format!("Sync refresh failed: {e:#}")),
+                }
+            }
+            SyncTask::DownloadOne { name, dest_dir } => match download_one(&name, &dest_dir) {
+                Ok(dest) => SyncOutcome::Fetched {
+                    packs: sv.soundfonts().map(|s| s.packs).unwrap_or_default(),
+                    mix: None,
+                    pull_mix: false,
+                    downloaded: vec![dest],
+                    notice: Some(format!("Downloaded {name} from server")),
+                },
+                Err(e) => SyncOutcome::Error(format!("Download {name} failed: {e:#}")),
+            },
+            SyncTask::PushMix(mix) => match sv.save_ambient_mix(&mix) {
+                Ok(saved) => SyncOutcome::MixSaved {
+                    mix: saved,
+                    notice: Some("Saved SoundFont mix to server".into()),
+                },
+                Err(e) => SyncOutcome::Error(format!("Couldn't save mix to server: {e:#}")),
+            },
+            SyncTask::DeletePack(name) => {
+                if let Err(e) = sv.delete_soundfont(&name) {
+                    return SyncOutcome::Error(format!("Server delete {name} failed: {e:#}"));
+                }
+                let packs = sv.soundfonts().map(|s| s.packs).unwrap_or_default();
+                SyncOutcome::PackDeleted {
+                    packs,
+                    notice: format!("Removed {name} from server"),
+                }
+            }
+        }
+    }
+
+    fn poll_sync(&mut self, ctx: &egui::Context, settings: &Settings, prefs: &mut Prefs) {
+        let outcome = match self.sync_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(o)) => Some(o),
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.sync_busy = false;
+                self.sync_rx = None;
+                None
+            }
+            _ => None,
+        };
+        let Some(outcome) = outcome else { return };
+        self.sync_busy = false;
+        self.sync_rx = None;
+
+        match outcome {
+            SyncOutcome::Fetched { packs, mix, pull_mix, downloaded, notice } => {
+                self.server_packs = packs;
+                if let Some(ref m) = mix {
+                    self.server_mix = Some(m.clone());
+                }
+                if !downloaded.is_empty() {
+                    self.refresh_discovered(settings);
+                    self.ensure_gm_fallback_preloaded();
+                }
+                if pull_mix && let Some(m) = mix {
+                    self.apply_server_mix(&m, settings, prefs);
+                }
+                if let Some(msg) = notice {
+                    self.notice = Some(msg);
+                }
+            }
+            SyncOutcome::MixSaved { mix, notice } => {
+                self.server_mix = Some(mix);
+                if let Some(msg) = notice {
+                    self.notice = Some(msg);
+                }
+            }
+            SyncOutcome::PackDeleted { packs, notice } => {
+                self.server_packs = packs;
+                self.notice = Some(notice);
+            }
+            SyncOutcome::Error(err) => {
+                self.error = Some(err);
+            }
+        }
+
+        if self.pending_mix_push && !self.sync_busy && prefs.ambient_auto_sync && server_configured(prefs) {
+            self.pending_mix_push = false;
+            self.spawn_sync(Some(ctx.clone()), prefs, SyncTask::PushMix(Self::build_mix(prefs)));
         }
     }
 
@@ -212,6 +571,7 @@ impl AmbientTab {
                 if let Err(e) = prefs.save(settings) {
                     self.error = Some(format!("Loaded SoundFont, but couldn't save preference: {e:#}"));
                 }
+                self.maybe_auto_push_mix(prefs);
             }
             Err(e) => {
                 self.error = Some(format!("Couldn't load SoundFont: {e:#}"));
@@ -347,6 +707,16 @@ impl AmbientTab {
         if !errors.is_empty() {
             self.error = Some(format!("Couldn't import SoundFont: {}", errors.join("; ")));
         }
+        if !imported.is_empty() && prefs.ambient_auto_sync && server_configured(prefs) {
+            self.spawn_sync(
+                None,
+                prefs,
+                SyncTask::UploadAndPush {
+                    files: imported,
+                    mix: Some(Self::build_mix(prefs)),
+                },
+            );
+        }
         logs
     }
 
@@ -382,6 +752,7 @@ impl AmbientTab {
         if let Err(e) = prefs.save(settings) {
             self.error = Some(format!("Couldn't save SoundFont mix: {e:#}"));
         }
+        self.maybe_auto_push_mix(prefs);
     }
 
     fn set_preset(&mut self, inst: Instrument, choice: Option<(i32, i32)>, settings: &Settings, prefs: &mut Prefs) {
@@ -397,9 +768,11 @@ impl AmbientTab {
         if let Err(e) = prefs.save(settings) {
             self.error = Some(format!("Couldn't save preset selection: {e:#}"));
         }
+        self.maybe_auto_push_mix(prefs);
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, settings: &Settings, prefs: &mut Prefs, player: &Arc<Player>) {
+        self.poll_sync(ui.ctx(), settings, prefs);
         self.ensure_soundfont_checked(settings, prefs);
         let p = theme::pal(ui);
         let ps = player.status();
@@ -617,6 +990,7 @@ impl AmbientTab {
                         self.clear_default_routed_presets(prefs);
                         prefs.ambient_soundfont = None;
                         let _ = prefs.save(settings);
+                        self.maybe_auto_push_mix(prefs);
                     }
                     for path in &paths {
                         let name = sf_label(path);
@@ -645,6 +1019,7 @@ impl AmbientTab {
                         });
                         if remove_clicked {
                             self.pending_remove = Some(path.clone());
+                            self.remove_from_server = false;
                         }
                     }
                 });
@@ -654,6 +1029,11 @@ impl AmbientTab {
                         .ok()
                         .map(|m| format!(" ({:.1} MB)", m.len() as f64 / (1024.0 * 1024.0)))
                         .unwrap_or_default();
+                    let target_name = target.file_name().and_then(|n| n.to_str()).map(String::from);
+                    let on_server = server_configured(prefs)
+                        && target_name
+                            .as_deref()
+                            .is_some_and(|n| self.server_packs.iter().any(|sp| sp.name == n));
                     theme::card(ui)
                         .stroke(Stroke::new(1.0, theme::ERR))
                         .inner_margin(egui::Margin::symmetric(12, 8))
@@ -666,14 +1046,96 @@ impl AmbientTab {
                                     ))
                                     .color(p.text),
                                 );
+                                if on_server {
+                                    ui.checkbox(&mut self.remove_from_server, "Also remove from server");
+                                }
                                 if theme::button(ui, None, "Cancel", Kind::Secondary).clicked() {
                                     self.pending_remove = None;
                                 }
                                 if theme::button(ui, Some(Icon::Cross), "Remove", Kind::Danger).clicked() {
+                                    let delete_remote = self.remove_from_server && on_server;
                                     self.remove_sf2(&target, settings, prefs);
+                                    if delete_remote && let Some(name) = target_name {
+                                        self.spawn_sync(Some(ui.ctx().clone()), prefs, SyncTask::DeletePack(name));
+                                    }
                                 }
                             });
                         });
+                }
+
+                if server_configured(prefs) {
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let sync_label = if self.sync_busy { "Syncing…" } else { "Sync with server" };
+                        if ui.add_enabled(!self.sync_busy, |ui: &mut egui::Ui| theme::button(ui, Some(Icon::Refresh), sync_label, Kind::Secondary)).clicked() {
+                            self.spawn_sync(
+                                Some(ui.ctx().clone()),
+                                prefs,
+                                SyncTask::FullSync {
+                                    local_files: self.discovered.clone(),
+                                    local_mix: Self::build_mix(prefs),
+                                    dest_dir: settings.cache_dir.join("soundfonts"),
+                                    pull_mix: false,
+                                },
+                            );
+                        }
+                        if ui.add_enabled(!self.sync_busy, |ui: &mut egui::Ui| theme::button(ui, None, "Push mix", Kind::Secondary)).clicked() {
+                            self.spawn_sync(Some(ui.ctx().clone()), prefs, SyncTask::PushMix(Self::build_mix(prefs)));
+                        }
+                        if ui.add_enabled(!self.sync_busy, |ui: &mut egui::Ui| theme::button(ui, None, "Pull mix", Kind::Secondary)).clicked() {
+                            self.spawn_sync(Some(ui.ctx().clone()), prefs, SyncTask::FetchOnly { pull_mix: true });
+                        }
+                        if ui.checkbox(&mut prefs.ambient_auto_sync, "Auto-sync").changed() {
+                            let _ = prefs.save(settings);
+                            if prefs.ambient_auto_sync && !self.sync_busy {
+                                self.spawn_sync(
+                                    Some(ui.ctx().clone()),
+                                    prefs,
+                                    SyncTask::FullSync {
+                                        local_files: self.discovered.clone(),
+                                        local_mix: Self::build_mix(prefs),
+                                        dest_dir: settings.cache_dir.join("soundfonts"),
+                                        pull_mix: true,
+                                    },
+                                );
+                            }
+                        }
+                    });
+                    let missing_local: Vec<ServerSoundFontPack> = self
+                        .server_packs
+                        .iter()
+                        .filter(|sp| self.find_local_pack(&sp.name).is_none())
+                        .cloned()
+                        .collect();
+                    if !missing_local.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("On server (click to download)").small().color(p.dim));
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for sp in &missing_local {
+                                let label = format!(
+                                    "{} ({:.1} MB)",
+                                    sp.name.trim_end_matches(".sf2").trim_end_matches(".SF2"),
+                                    sp.size as f64 / (1024.0 * 1024.0)
+                                );
+                                if ui
+                                    .add_enabled(!self.sync_busy, |ui: &mut egui::Ui| {
+                                        theme::button(ui, Some(Icon::Plus), &label, Kind::Secondary)
+                                    })
+                                    .clicked()
+                                {
+                                    self.spawn_sync(
+                                        Some(ui.ctx().clone()),
+                                        prefs,
+                                        SyncTask::DownloadOne {
+                                            name: sp.name.clone(),
+                                            dest_dir: settings.cache_dir.join("soundfonts"),
+                                        },
+                                    );
+                                }
+                            }
+                        });
+                    }
                 }
 
                 let genre_insts = self.genre.instruments();
@@ -703,6 +1165,7 @@ impl AmbientTab {
                                         prefs.ambient_presets.remove(inst.key());
                                     }
                                     let _ = prefs.save(settings);
+                                    self.maybe_auto_push_mix(prefs);
                                 }
                             });
                         }

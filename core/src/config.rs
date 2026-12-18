@@ -105,6 +105,8 @@ pub struct Prefs {
     pub ambient_instruments: BTreeMap<String, String>,
     /// Per-instrument SoundFont preset overrides (`instrument_key -> [bank, patch]`).
     pub ambient_presets: BTreeMap<String, [i32; 2]>,
+    /// Sync SoundFonts & instrument mixes with the music server automatically.
+    pub ambient_auto_sync: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -340,6 +342,7 @@ impl Default for Prefs {
             ambient_soundfont: None,
             ambient_instruments: BTreeMap::new(),
             ambient_presets: BTreeMap::new(),
+            ambient_auto_sync: false,
         }
     }
 }
@@ -458,6 +461,7 @@ impl Prefs {
                         .collect()
                 })
                 .unwrap_or_default(),
+            ambient_auto_sync: v.get("ambient_auto_sync").and_then(|x| x.as_bool()).unwrap_or(false),
         }
     }
 
@@ -492,6 +496,7 @@ impl Prefs {
         v["ambient_soundfont"] = path(&self.ambient_soundfont).into();
         v["ambient_instruments"] = serde_json::to_value(&self.ambient_instruments)?;
         v["ambient_presets"] = serde_json::to_value(&self.ambient_presets)?;
+        v["ambient_auto_sync"] = self.ambient_auto_sync.into();
         v["last_space"] = match &self.last_space {
             Some((total, free, music, date)) => serde_json::json!({"total": total, "free": free, "music": music, "date": date}),
             None => serde_json::Value::Null,
@@ -625,6 +630,7 @@ mod tests {
                 ("jazz_piano".into(), [0, 4]),
                 ("jazz_drums".into(), [128, 40]),
             ]),
+            ambient_auto_sync: true,
         };
         p.save(&s).unwrap();
         assert_eq!(Prefs::load(&s), p);

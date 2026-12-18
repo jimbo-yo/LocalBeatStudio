@@ -61,6 +61,7 @@ struct NameDialog {
 enum NowTab {
     Queue,
     Details,
+    Lyrics,
     Visualizer,
 }
 
@@ -229,6 +230,8 @@ pub struct LibraryUi {
     viz_cycle: bool,
     /// The song the visualizer last saw (auto-cycle on a new song).
     viz_song: Option<PathBuf>,
+    /// Now Playing's Lyrics tab.
+    lyrics: crate::lyrics_ui::LyricsView,
     sort: AlbumSort,
     /// The last status, to notice the end of the queue (repeat).
     last: Status,
@@ -318,6 +321,7 @@ impl LibraryUi {
             stage: None,
             viz_cycle: session.viz_cycle,
             viz_song: None,
+            lyrics: Default::default(),
             sort: AlbumSort::Artist,
             last: Status::default(),
             actions: Vec::new(),
@@ -722,7 +726,7 @@ impl LibraryUi {
                 self.play(lib.albums[ok].songs.clone(), 3);
                 self.queue_open = true;
             }
-            "now" | "now-details" | "now-viz" => {
+            "now" | "now-details" | "now-viz" | "now-lyrics" => {
                 self.play(lib.albums[ok].songs.clone(), 3);
                 self.open_now();
                 if demo == "now-details" {
@@ -730,6 +734,12 @@ impl LibraryUi {
                 }
                 if demo == "now-viz" {
                     self.now_tab = NowTab::Visualizer;
+                }
+                if demo == "now-lyrics" {
+                    self.now_tab = NowTab::Lyrics;
+                    if let Some(&i) = lib.albums[ok].songs.get(3) {
+                        self.lyrics.demo(&lib.songs[i].path);
+                    }
                 }
             }
             "stage" | "stage-particles" | "stage-liquid" => {
@@ -2477,7 +2487,7 @@ impl LibraryUi {
         // ---- right: Queue / Details
         ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
             ui.horizontal(|ui| {
-                for (tab, label) in [(NowTab::Queue, "Queue"), (NowTab::Details, "Details"), (NowTab::Visualizer, "Visualizer")] {
+                for (tab, label) in [(NowTab::Queue, "Queue"), (NowTab::Details, "Details"), (NowTab::Lyrics, "Lyrics"), (NowTab::Visualizer, "Visualizer")] {
                     let on = self.now_tab == tab;
                     let text = egui::RichText::new(label).font(if on { theme::bold(18.0) } else { theme::medium(18.0) }).color(if on { p.text } else { p.faint });
                     let r = ui.add(egui::Label::new(text).sense(Sense::click()));
@@ -2523,6 +2533,11 @@ impl LibraryUi {
             match self.now_tab {
                 NowTab::Queue => self.now_queue(ui, lib),
                 NowTab::Details => self.now_details(ui, &x, si),
+                NowTab::Lyrics => {
+                    if let Some(t) = self.lyrics.ui(ui, &self.settings, &x, self.last.position) {
+                        self.player.seek(t);
+                    }
+                }
                 NowTab::Visualizer => {
                     let r = ui.available_rect_before_wrap();
                     let r = Rect::from_min_max(r.min, pos2(r.right(), r.bottom().min(r.top() + r.width() * 0.75))).shrink2(vec2(0.0, 4.0));
