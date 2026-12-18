@@ -102,6 +102,58 @@ enum SyncTask {
     DeletePack(String),
 }
 
+/// The largest pack the music server takes (LocalBeatServer `MAX_SF2_BYTES`).
+/// Bigger ones stay on this computer.
+const SERVER_MAX_SOUNDFONT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Why a pack of `size` bytes is not sent to the server, if it isn't.
+fn upload_skip_reason(name: &str, size: u64) -> Option<String> {
+    (size > SERVER_MAX_SOUNDFONT_BYTES).then(|| {
+        format!(
+            "{name} stays on this computer ({} MB; the server takes up to {} MB)",
+            size / 1_000_000,
+            SERVER_MAX_SOUNDFONT_BYTES / 1_000_000
+        )
+    })
+}
+
+/// Sends every pack in `files` that `packs` (the server's) lacks. A pack too
+/// big for the server, or one it refuses, is skipped with a note so the rest
+/// still go up. Returns how many were uploaded and the notes.
+fn upload_missing(
+    sv: &Subsonic,
+    files: &[PathBuf],
+    packs: &mut Vec<ServerSoundFontPack>,
+) -> (usize, Vec<String>) {
+    let mut uploaded = 0;
+    let mut notes = Vec::new();
+    for local in files {
+        let Some(fname) = local.file_name().and_then(|n| n.to_str()) else { continue };
+        if packs.iter().any(|p| p.name == fname) {
+            continue;
+        }
+        let size = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+        if let Some(reason) = upload_skip_reason(fname, size) {
+            notes.push(reason);
+            continue;
+        }
+        match sv.upload_soundfont(fname, local) {
+            Ok(info) => {
+                packs.push(info);
+                uploaded += 1;
+            }
+            Err(e) => notes.push(format!("{fname} not uploaded: {e:#}")),
+        }
+    }
+    (uploaded, notes)
+}
+
+/// A sync's notice with the skipped packs after it.
+fn with_notes(head: Option<String>, notes: &[String]) -> Option<String> {
+    let parts: Vec<&str> = head.as_deref().into_iter().chain(notes.iter().map(String::as_str)).collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 fn server_configured(prefs: &Prefs) -> bool {
     !prefs.server.url.trim().is_empty()
         && !prefs.server.login.trim().is_empty()
@@ -412,19 +464,7 @@ impl AmbientTab {
                     Err(e) => return SyncOutcome::Error(format!("Sync failed: {e:#}")),
                 };
                 let mut packs = sf.packs;
-                let mut uploaded_count = 0usize;
-                for local in &local_files {
-                    let Some(fname) = local.file_name().and_then(|n| n.to_str()) else { continue };
-                    if !packs.iter().any(|p| p.name == fname) {
-                        match sv.upload_soundfont(fname, local) {
-                            Ok(info) => {
-                                packs.push(info);
-                                uploaded_count += 1;
-                            }
-                            Err(e) => return SyncOutcome::Error(format!("Upload {fname} failed: {e:#}")),
-                        }
-                    }
-                }
+                let (uploaded_count, mut notes) = upload_missing(&sv, &local_files, &mut packs);
                 let mut downloaded = Vec::new();
                 for pack in &packs {
                     let has_local = local_files
@@ -433,7 +473,7 @@ impl AmbientTab {
                     if !has_local {
                         match download_one(&pack.name, &dest_dir) {
                             Ok(path) => downloaded.push(path),
-                            Err(e) => return SyncOutcome::Error(format!("Download {} failed: {e:#}", pack.name)),
+                            Err(e) => notes.push(format!("{} not downloaded: {e:#}", pack.name)),
                         }
                     }
                 }
@@ -455,18 +495,12 @@ impl AmbientTab {
                     mix,
                     pull_mix,
                     downloaded,
-                    notice: msg,
+                    notice: with_notes(msg, &notes),
                 }
             }
             SyncTask::UploadAndPush { files, mix } => {
-                let mut uploaded = 0usize;
-                for p in files {
-                    let Some(fname) = p.file_name().and_then(|n| n.to_str()) else { continue };
-                    if let Err(e) = sv.upload_soundfont(fname, &p) {
-                        return SyncOutcome::Error(format!("Auto-upload {fname} failed: {e:#}"));
-                    }
-                    uploaded += 1;
-                }
+                // Just imported: send them even if the server has a pack of that name.
+                let (uploaded, notes) = upload_missing(&sv, &files, &mut Vec::new());
                 if let Some(m) = mix
                     && let Err(e) = sv.save_ambient_mix(&m)
                 {
@@ -478,7 +512,10 @@ impl AmbientTab {
                         mix: sf.mix,
                         pull_mix: false,
                         downloaded: Vec::new(),
-                        notice: (uploaded > 0).then(|| format!("Uploaded {uploaded} SoundFont(s) to server")),
+                        notice: with_notes(
+                            (uploaded > 0).then(|| format!("Uploaded {uploaded} SoundFont(s) to server")),
+                            &notes,
+                        ),
                     },
                     Err(e) => SyncOutcome::Error(format!("Sync refresh failed: {e:#}")),
                 }
@@ -1564,5 +1601,30 @@ impl AmbientTab {
             ui.add_space(14.0);
             self.backdrop_card_ui(ui, settings, prefs);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packs_over_the_server_limit_stay_here() {
+        // Live HQ Natural SoundFont GM: 945,937,616 bytes.
+        let note = upload_skip_reason("Live HQ.sf2", 945_937_616).unwrap();
+        assert!(note.contains("945 MB") && note.contains("536 MB"), "{note}");
+        assert!(upload_skip_reason("Orchestra.sf2", 490_325_936).is_none());
+        assert!(upload_skip_reason("Exact.sf2", SERVER_MAX_SOUNDFONT_BYTES).is_none());
+    }
+
+    #[test]
+    fn skipped_packs_follow_the_notice() {
+        let notes = vec!["A stays".to_string(), "B not uploaded".to_string()];
+        assert_eq!(
+            with_notes(Some("Synced".into()), &notes).as_deref(),
+            Some("Synced · A stays · B not uploaded")
+        );
+        assert_eq!(with_notes(None, &notes).as_deref(), Some("A stays · B not uploaded"));
+        assert_eq!(with_notes(None, &[]), None);
     }
 }
