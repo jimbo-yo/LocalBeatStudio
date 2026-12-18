@@ -233,6 +233,39 @@ impl MasterFx {
         reverb_room: f32,
         warmth: f32,
     ) -> (f32, f32) {
+        self.process_with_bed(
+            dry_l,
+            dry_r,
+            delay_send_l,
+            delay_send_r,
+            delay_wet,
+            delay_fb,
+            reverb_wet,
+            reverb_room,
+            warmth,
+            0.0,
+            0.0,
+        )
+    }
+
+    /// Runs the music delay/reverb/warmth chain, mixes in a dry ambient bed post-reverb
+    /// (avoiding comb-filter ringing on continuous noise/nature), then applies DC blocking and limiting.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn process_with_bed(
+        &mut self,
+        dry_l: f32,
+        dry_r: f32,
+        delay_send_l: f32,
+        delay_send_r: f32,
+        delay_wet: f32,
+        delay_fb: f32,
+        reverb_wet: f32,
+        reverb_room: f32,
+        warmth: f32,
+        bed_l: f32,
+        bed_r: f32,
+    ) -> (f32, f32) {
         let (dl, dr) = self.delay.process(delay_send_l, delay_send_r, delay_fb);
         let pre_l = dry_l + dl * delay_wet;
         let pre_r = dry_r + dr * delay_wet;
@@ -246,13 +279,25 @@ impl MasterFx {
         self.warm_l = mix_l * (1.0 - w) + self.warm_l * w;
         self.warm_r = mix_r * (1.0 - w) + self.warm_r * w;
 
+        self.finish(self.warm_l + bed_l, self.warm_r + bed_r)
+    }
+
+    /// Bypass delay/reverb/warmth for pure nature/noise soundscapes so continuous
+    /// broadband audio is never comb-filtered, while still applying DC blocking and limiting.
+    #[inline]
+    pub fn process_clean(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        self.finish(in_l, in_r)
+    }
+
+    #[inline]
+    fn finish(&mut self, l: f32, r: f32) -> (f32, f32) {
         // DC blocker.
-        let dc_l = self.warm_l - self.dc_in_l + 0.996 * self.dc_out_l;
-        self.dc_in_l = self.warm_l;
+        let dc_l = l - self.dc_in_l + 0.996 * self.dc_out_l;
+        self.dc_in_l = l;
         self.dc_out_l = dc_l;
 
-        let dc_r = self.warm_r - self.dc_in_r + 0.996 * self.dc_out_r;
-        self.dc_in_r = self.warm_r;
+        let dc_r = r - self.dc_in_r + 0.996 * self.dc_out_r;
+        self.dc_in_r = r;
         self.dc_out_r = dc_r;
 
         // Soft ceiling limiter (prevents clipping & guards against NaN/Inf).
