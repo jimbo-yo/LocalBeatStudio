@@ -39,6 +39,44 @@ pub fn writer_key() -> Result<(PathBuf, String)> {
     Ok((path, text.trim().to_string()))
 }
 
+/// `<config>/join-claim.json`: the invite token and the tunnel keys made for
+/// it, saved before the claim. The server takes a repeat claim with the same
+/// WireGuard key for 5 minutes and answers with the same device, so a join
+/// that fails after the claim (saving here) can be tried again without a
+/// second device or a writer key the Mac already has. Removed once joined.
+fn claim_file(s: &Settings) -> PathBuf {
+    s.config_dir.join("join-claim.json")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingClaim {
+    token: String,
+    keys: WgKeys,
+}
+
+/// The keys for claiming `token`: the saved ones from an earlier try of the
+/// same invite, else new ones, saved first (so nothing is claimed unless
+/// this computer can write its settings).
+fn claim_keys(s: &Settings, token: &str) -> Result<WgKeys> {
+    let f = claim_file(s);
+    if let Some(p) = std::fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str::<PendingClaim>(&t).ok()) {
+        if p.token == token {
+            return Ok(p.keys);
+        }
+    }
+    let keys = WgKeys::generate()?;
+    std::fs::create_dir_all(&s.config_dir).with_context(|| format!("creating {}", s.config_dir.display()))?;
+    let text = serde_json::to_string(&PendingClaim { token: token.to_string(), keys: keys.clone() })?;
+    std::fs::write(&f, text).with_context(|| format!("writing {}", f.display()))?;
+    // Holds a private key: for this user only.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).ok();
+    }
+    Ok(keys)
+}
+
 // ---------------------------------------------------------------------------
 // Invite-based onboarding & admin invite helpers (docs/onboarding.md)
 // ---------------------------------------------------------------------------
@@ -57,7 +95,7 @@ pub struct ClaimOutcome {
 /// sends `DELETE /claim` so the server immediately burns the bootstrap peer.
 pub fn claim(s: &Settings, invite_text: &str, prefs: &mut Prefs) -> Result<ClaimOutcome> {
     let invite = Invite::parse(invite_text)?;
-    let keys = WgKeys::generate()?;
+    let keys = claim_keys(s, &invite.token)?;
     let ssh = if invite.role == Role::Admin { Some(writer_key()?) } else { None };
     let ssh_pub = ssh.as_ref().map(|(_, pub_key)| pub_key.as_str());
 
@@ -112,6 +150,7 @@ pub fn claim(s: &Settings, invite_text: &str, prefs: &mut Prefs) -> Result<Claim
 
     prefs.role = Some(claimed.role);
     prefs.save(s)?;
+    std::fs::remove_file(claim_file(s)).ok();
     tunnel::reset_active_tunnel();
 
     if let Err(e) = join::ack_claim(&claim_base, &invite.token) {

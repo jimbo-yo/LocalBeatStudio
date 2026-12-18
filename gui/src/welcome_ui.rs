@@ -203,7 +203,9 @@ impl WelcomeUi {
     }
 
     fn capture_global_paste(&mut self, ctx: &egui::Context) {
-        if self.busy {
+        // A focused text field pastes on its own: taking the paste here too
+        // put the link in twice.
+        if self.busy || ctx.memory(|m| m.focused().is_some()) {
             return;
         }
         let pasted: Option<String> = ctx.input(|i| {

@@ -230,6 +230,9 @@ pub fn scan_host_key(s: &Settings, sp: &ServerPrefs) -> Result<(String, String)>
 /// Pins the lines from [`scan_host_key`].
 pub fn save_host_key(s: &Settings, lines: &str) -> Result<()> {
     let f = known_hosts(s);
+    // A new install has no config folder yet (joining from an invite
+    // reaches here before anything else has been saved).
+    std::fs::create_dir_all(&s.config_dir).with_context(|| format!("creating {}", s.config_dir.display()))?;
     std::fs::write(&f, lines).with_context(|| format!("writing {}", f.display()))
 }
 
