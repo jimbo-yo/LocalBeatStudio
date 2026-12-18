@@ -3,7 +3,7 @@
 //! No OS or UI dependencies: renders 48 kHz interleaved stereo `f32` audio for
 //! LocalBeat Studio (`localbeat-player::LiveSource`) and future Android integration.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,18 +16,28 @@ use crate::classical::{ChannelTarget, ClassicalComposer, ClassicalRouter};
 use crate::electronic::ElectronicComposer;
 use crate::fx::MasterFx;
 use crate::jazz::{JazzComposer, JazzRouter};
+use crate::nature::NatureEngine;
 use crate::rock::{RockComposer, RockRouter};
+use crate::samples::{LayerSourceState, THUNDER_ONESHOT_MAX_SECS};
 use crate::soundfont::{SoundFontEngine, catalog_from_soundfont};
 use crate::synth::{DrumSynth, DspSynth};
 use crate::theory::{Rng, intensity_label};
 
+pub use crate::nature::{SoundLayer, SoundscapePreset};
+pub use crate::samples::{
+    SUPPORTED_SAMPLE_EXTS, SampleClip, SampleInfo, SampleRoute, discover_soundscape_samples,
+    import_soundscape_sample, inspect_sample_file, is_supported_sample_path,
+    remove_soundscape_sample, suggest_layer_from_name,
+};
 pub use crate::soundfont::{PresetEntry, SoundFontCatalog, inspect_soundfont_file};
 
 pub mod classical;
 pub mod electronic;
 pub mod fx;
 pub mod jazz;
+pub mod nature;
 pub mod rock;
+pub mod samples;
 pub mod soundfont;
 pub mod synth;
 pub mod theory;
@@ -43,10 +53,17 @@ pub enum Genre {
     Jazz,
     Rock,
     Electronic,
+    Nature,
 }
 
 impl Genre {
-    pub const ALL: [Genre; 4] = [Genre::Classical, Genre::Jazz, Genre::Rock, Genre::Electronic];
+    pub const ALL: [Genre; 5] = [
+        Genre::Classical,
+        Genre::Jazz,
+        Genre::Rock,
+        Genre::Electronic,
+        Genre::Nature,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -54,6 +71,7 @@ impl Genre {
             Genre::Jazz => "Jazz",
             Genre::Rock => "Rock",
             Genre::Electronic => "Electronic",
+            Genre::Nature => "Nature & Noise",
         }
     }
 
@@ -63,6 +81,7 @@ impl Genre {
             Genre::Jazz => "Piano, upright bass, vibraphone & brushes · Swung standards to cool lounge",
             Genre::Rock => "Clean & overdriven guitar, bass & drums · Post-rock to driving grooves",
             Genre::Electronic => "Warm pads, arpeggios & groove · Pure DSP synthesis",
+            Genre::Nature => "Real nature samples & colored noise · Ocean, rain on roof, thunder, fire",
         }
     }
 
@@ -71,7 +90,7 @@ impl Genre {
             Genre::Classical => &Instrument::CLASSICAL,
             Genre::Jazz => &Instrument::JAZZ,
             Genre::Rock => &Instrument::ROCK,
-            Genre::Electronic => &[],
+            Genre::Electronic | Genre::Nature => &[],
         }
     }
 
@@ -112,6 +131,15 @@ impl Genre {
                     "Soft downtempo groove, gentle sidechain pads & delayed pluck arpeggios"
                 } else {
                     "Driving melodic four-on-the-floor pulse, bright resonant sweeps & crisp hats"
+                }
+            }
+            Genre::Nature => {
+                if int < 0.30 {
+                    "Hushed & distant · Mellow warmth with gentle air and soft horizons"
+                } else if int < 0.68 {
+                    "Natural acoustic balance · Rolling surf, steady rainfall & organic detail"
+                } else {
+                    "Rich & lively atmosphere · Brisk wind, vivid crests, crackles & deep storm presence"
                 }
             }
         }
@@ -268,6 +296,13 @@ struct SharedState {
     intensity_bits: AtomicU32,
     use_soundfont: AtomicBool,
     variation_seq: AtomicU64,
+    sound_layers: [AtomicU32; SoundLayer::COUNT],
+    backdrop_level: AtomicU32,
+    sample_seq: AtomicU64,
+    sample_routes: Mutex<[SampleRoute; SoundLayer::COUNT]>,
+    decoded_samples: Mutex<BTreeMap<String, Arc<SampleClip>>>,
+    custom_sample_paths: Mutex<BTreeMap<String, PathBuf>>,
+    decoding_inflight: Mutex<HashSet<String>>,
     loaded_fonts: Mutex<BTreeMap<String, (Arc<SoundFont>, SoundFontCatalog)>>,
     default_font: Mutex<Option<String>>,
     routes: Mutex<[InstrumentRoute; Instrument::COUNT]>,
@@ -315,6 +350,13 @@ fn stem(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+fn sample_stem(name: &str) -> &str {
+    Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name)
+}
+
 /// Thread-safe handle shared between the UI and the audio rendering engine.
 #[derive(Clone)]
 pub struct AmbientController {
@@ -323,19 +365,29 @@ pub struct AmbientController {
 
 impl AmbientController {
     pub fn new(genre: Genre, intensity: f32) -> Self {
-        AmbientController {
+        let default_layers = SoundscapePreset::OceanWaves.levels();
+        let ctrl = AmbientController {
             shared: Arc::new(SharedState {
                 genre_bits: AtomicU32::new(genre as u32),
                 intensity_bits: AtomicU32::new(intensity.clamp(0.0, 1.0).to_bits()),
                 use_soundfont: AtomicBool::new(true),
                 variation_seq: AtomicU64::new(0),
+                sound_layers: std::array::from_fn(|i| AtomicU32::new(default_layers[i].to_bits())),
+                backdrop_level: AtomicU32::new(0.0f32.to_bits()),
+                sample_seq: AtomicU64::new(1),
+                sample_routes: Mutex::new(std::array::from_fn(|_| SampleRoute::Default)),
+                decoded_samples: Mutex::new(BTreeMap::new()),
+                custom_sample_paths: Mutex::new(BTreeMap::new()),
+                decoding_inflight: Mutex::new(HashSet::new()),
                 loaded_fonts: Mutex::new(BTreeMap::new()),
                 default_font: Mutex::new(None),
                 routes: Mutex::new(std::array::from_fn(|_| InstrumentRoute::Default)),
                 preset_overrides: Mutex::new([None; Instrument::COUNT]),
                 telemetry: Mutex::new(Telemetry::default()),
             }),
-        }
+        };
+        ctrl.kick_decode_for_active_layers();
+        ctrl
     }
 
     pub fn genre(&self) -> Genre {
@@ -343,6 +395,7 @@ impl AmbientController {
             1 => Genre::Jazz,
             2 => Genre::Rock,
             3 => Genre::Electronic,
+            4 => Genre::Nature,
             _ => Genre::Classical,
         }
     }
@@ -361,6 +414,313 @@ impl AmbientController {
 
     pub fn next_variation(&self) {
         self.shared.variation_seq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn sound_layer(&self, layer: SoundLayer) -> f32 {
+        f32::from_bits(self.shared.sound_layers[layer as usize].load(Ordering::Relaxed))
+    }
+
+    pub fn set_sound_layer(&self, layer: SoundLayer, level: f32) {
+        let clamped = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+        self.shared.sound_layers[layer as usize].store(clamped.to_bits(), Ordering::Relaxed);
+        if clamped > 0.005 {
+            self.kick_decode_for_active_layers();
+        }
+    }
+
+    pub fn sound_layers(&self) -> [f32; SoundLayer::COUNT] {
+        std::array::from_fn(|i| f32::from_bits(self.shared.sound_layers[i].load(Ordering::Relaxed)))
+    }
+
+    pub fn set_sound_layers(&self, levels: [f32; SoundLayer::COUNT]) {
+        for (dst, &src) in self.shared.sound_layers.iter().zip(levels.iter()) {
+            let clamped = if src.is_finite() { src.clamp(0.0, 1.0) } else { 0.0 };
+            dst.store(clamped.to_bits(), Ordering::Relaxed);
+        }
+        self.kick_decode_for_active_layers();
+    }
+
+    pub fn apply_soundscape_preset(&self, preset: SoundscapePreset) {
+        self.set_sound_layers(preset.levels());
+    }
+
+    pub fn active_soundscape_preset(&self) -> Option<SoundscapePreset> {
+        SoundscapePreset::matching_preset(&self.sound_layers())
+    }
+
+    pub fn soundscape_summary(&self) -> String {
+        SoundscapePreset::describe_mix(&self.sound_layers())
+    }
+
+    pub fn backdrop_level(&self) -> f32 {
+        f32::from_bits(self.shared.backdrop_level.load(Ordering::Relaxed))
+    }
+
+    pub fn set_backdrop_level(&self, level: f32) {
+        let clamped = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+        self.shared.backdrop_level.store(clamped.to_bits(), Ordering::Relaxed);
+        if clamped > 0.005 {
+            self.kick_decode_for_active_layers();
+        }
+    }
+
+    /// Decodes a custom audio clip synchronously (if not yet cached) so it can be routed to any nature layer.
+    pub fn preload_soundscape_sample(&self, path: &Path) -> Result<String> {
+        let key = font_key(path);
+        self.shared
+            .custom_sample_paths
+            .lock()
+            .unwrap()
+            .insert(key.clone(), path.to_path_buf());
+        if self.shared.decoded_samples.lock().unwrap().contains_key(&key) {
+            return Ok(key);
+        }
+        let hint = samples::suggest_layer_from_name(&key);
+        let clip = samples::decode_sample_file(
+            path,
+            hint == Some(SoundLayer::Thunder),
+            samples::uses_offset_decorrelation(hint),
+        )?;
+        self.shared
+            .decoded_samples
+            .lock()
+            .unwrap()
+            .insert(key.clone(), clip);
+        self.shared.sample_seq.fetch_add(1, Ordering::Relaxed);
+        Ok(key)
+    }
+
+    /// Evicts a custom clip from memory and resets any layer routes pointing to it back to `Default`.
+    pub fn unload_soundscape_sample(&self, key: &str) {
+        self.shared.decoded_samples.lock().unwrap().remove(key);
+        self.shared.custom_sample_paths.lock().unwrap().remove(key);
+        let mut changed = false;
+        {
+            let mut routes = self.shared.sample_routes.lock().unwrap();
+            for route in routes.iter_mut() {
+                if *route == SampleRoute::Custom(key.to_string()) {
+                    *route = SampleRoute::Default;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.shared.sample_seq.fetch_add(1, Ordering::Relaxed);
+            self.kick_decode_for_active_layers();
+        }
+    }
+
+    pub fn set_sample_route(&self, layer: SoundLayer, route: SampleRoute) {
+        if !layer.supports_samples() {
+            return;
+        }
+        self.shared.sample_routes.lock().unwrap()[layer as usize] = route;
+        self.shared.sample_seq.fetch_add(1, Ordering::Relaxed);
+        self.kick_decode_for_active_layers();
+    }
+
+    pub fn sample_route(&self, layer: SoundLayer) -> SampleRoute {
+        if !layer.supports_samples() {
+            return SampleRoute::BuiltinDsp;
+        }
+        self.shared.sample_routes.lock().unwrap()[layer as usize].clone()
+    }
+
+    pub fn sample_routes(&self) -> [SampleRoute; SoundLayer::COUNT] {
+        self.shared.sample_routes.lock().unwrap().clone()
+    }
+
+    pub fn clear_sample_routes(&self) {
+        *self.shared.sample_routes.lock().unwrap() = std::array::from_fn(|_| SampleRoute::Default);
+        self.shared.sample_seq.fetch_add(1, Ordering::Relaxed);
+        self.kick_decode_for_active_layers();
+    }
+
+    fn collect_pending_decodes(&self) -> Vec<(String, Option<SoundLayer>, Option<PathBuf>)> {
+        let levels = self.sound_layers();
+        let routes = self.sample_routes();
+        let cache = self.shared.decoded_samples.lock().unwrap();
+        let custom_paths = self.shared.custom_sample_paths.lock().unwrap();
+        let mut inflight = self.shared.decoding_inflight.lock().unwrap();
+        let mut jobs = Vec::new();
+
+        for layer in SoundLayer::NATURE {
+            if levels[layer as usize] <= 0.005 {
+                continue;
+            }
+            match &routes[layer as usize] {
+                SampleRoute::BuiltinDsp => continue,
+                SampleRoute::Default => {
+                    for &bkey in samples::bundled_keys_for(layer) {
+                        if !cache.contains_key(bkey) && inflight.insert(bkey.to_string()) {
+                            jobs.push((bkey.to_string(), Some(layer), None));
+                        }
+                    }
+                }
+                SampleRoute::Custom(key) => {
+                    if !cache.contains_key(key)
+                        && let Some(path) = custom_paths.get(key)
+                        && inflight.insert(key.clone())
+                    {
+                        jobs.push((key.clone(), Some(layer), Some(path.clone())));
+                    }
+                }
+            }
+        }
+        jobs
+    }
+
+    fn run_decode_jobs(shared: &Arc<SharedState>, jobs: Vec<(String, Option<SoundLayer>, Option<PathBuf>)>) {
+        let mut decoded_any = false;
+        for (key, hint, path_opt) in jobs {
+            let clip_res = match path_opt {
+                Some(path) => samples::decode_sample_file(
+                    &path,
+                    hint == Some(SoundLayer::Thunder),
+                    samples::uses_offset_decorrelation(hint),
+                ),
+                None => samples::decode_bundled(&key, hint),
+            };
+            if let Ok(clip) = clip_res {
+                shared.decoded_samples.lock().unwrap().insert(key.clone(), clip);
+                decoded_any = true;
+            }
+            shared.decoding_inflight.lock().unwrap().remove(&key);
+        }
+        if decoded_any {
+            shared.sample_seq.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn kick_decode_for_active_layers(&self) {
+        let jobs = self.collect_pending_decodes();
+        if jobs.is_empty() {
+            return;
+        }
+        let shared = self.shared.clone();
+        std::thread::spawn(move || Self::run_decode_jobs(&shared, jobs));
+    }
+
+    /// Synchronously decodes any samples needed by active layers (for deterministic unit tests).
+    pub fn ensure_nature_samples_ready(&self) {
+        let jobs = self.collect_pending_decodes();
+        if !jobs.is_empty() {
+            Self::run_decode_jobs(&self.shared, jobs);
+        }
+        // If background decode had already claimed keys, spin briefly until inflight clears for active layers.
+        loop {
+            let still_busy = {
+                let levels = self.sound_layers();
+                let routes = self.sample_routes();
+                let inflight = self.shared.decoding_inflight.lock().unwrap();
+                SoundLayer::NATURE.into_iter().any(|layer| {
+                    if levels[layer as usize] <= 0.005 {
+                        return false;
+                    }
+                    match &routes[layer as usize] {
+                        SampleRoute::Default => samples::bundled_keys_for(layer)
+                            .iter()
+                            .any(|k| inflight.contains(*k)),
+                        SampleRoute::Custom(k) => inflight.contains(k),
+                        SampleRoute::BuiltinDsp => false,
+                    }
+                })
+            };
+            if !still_busy {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn resolved_layer_sources(&self) -> [LayerSourceState; SoundLayer::COUNT] {
+        let routes = self.shared.sample_routes.lock().unwrap().clone();
+        let cache = self.shared.decoded_samples.lock().unwrap();
+        std::array::from_fn(|idx| {
+            let layer = match SoundLayer::ALL.into_iter().find(|&l| l as usize == idx) {
+                Some(l) if l.supports_samples() => l,
+                _ => return LayerSourceState::Dsp,
+            };
+            match &routes[idx] {
+                SampleRoute::BuiltinDsp => LayerSourceState::Dsp,
+                SampleRoute::Default => {
+                    let bkeys = samples::bundled_keys_for(layer);
+                    if bkeys.is_empty() {
+                        return LayerSourceState::Dsp;
+                    }
+                    let mut loaded = Vec::with_capacity(bkeys.len());
+                    for &k in bkeys {
+                        if let Some(c) = cache.get(k) {
+                            loaded.push(c.clone());
+                        }
+                    }
+                    if loaded.is_empty() {
+                        LayerSourceState::SamplePending
+                    } else if layer == SoundLayer::Thunder {
+                        LayerSourceState::SampleThunder(loaded)
+                    } else {
+                        LayerSourceState::SampleLoop(loaded.into_iter().next().unwrap())
+                    }
+                }
+                SampleRoute::Custom(key) => match cache.get(key) {
+                    None => LayerSourceState::SamplePending,
+                    Some(clip) => {
+                        if layer == SoundLayer::Thunder && clip.duration_secs <= THUNDER_ONESHOT_MAX_SECS {
+                            LayerSourceState::SampleThunder(vec![clip.clone()])
+                        } else {
+                            LayerSourceState::SampleLoop(clip.clone())
+                        }
+                    }
+                },
+            }
+        })
+    }
+
+    fn nature_sound_engine(&self) -> String {
+        let levels = self.sound_layers();
+        let routes = self.sample_routes();
+        let mut custom_names: Vec<&str> = Vec::new();
+        let mut any_starter = false;
+        let mut any_dsp = false;
+
+        for layer in SoundLayer::ALL {
+            let idx = layer as usize;
+            if levels[idx] <= 0.005 {
+                continue;
+            }
+            if !layer.supports_samples() {
+                any_dsp = true;
+                continue;
+            }
+            match &routes[idx] {
+                SampleRoute::Default => any_starter = true,
+                SampleRoute::BuiltinDsp => any_dsp = true,
+                SampleRoute::Custom(key) => {
+                    let name = sample_stem(key);
+                    if !custom_names.contains(&name) {
+                        custom_names.push(name);
+                    }
+                }
+            }
+        }
+
+        if !custom_names.is_empty() {
+            if custom_names.len() == 1 && !any_starter && !any_dsp {
+                format!("Custom · {}", custom_names[0])
+            } else if any_starter {
+                "Custom Samples + Starter".into()
+            } else if any_dsp {
+                "Custom Samples + DSP".into()
+            } else {
+                "Custom Samples".into()
+            }
+        } else if any_starter && any_dsp {
+            "Starter Samples + DSP".into()
+        } else if any_starter {
+            "Starter Samples · Nature & Noise".into()
+        } else {
+            "Pure DSP · Nature & Noise".into()
+        }
     }
 
     pub fn set_use_soundfont(&self, enabled: bool) {
@@ -485,9 +845,7 @@ impl AmbientController {
                 InstrumentRoute::Builtin => None,
                 InstrumentRoute::SoundFont(k) if fonts.contains_key(k) => Some(k.clone()),
                 InstrumentRoute::SoundFont(_) | InstrumentRoute::Default => {
-                    let Some(dk) = default.as_ref().filter(|k| fonts.contains_key(*k)) else {
-                        return None;
-                    };
+                    let dk = default.as_ref().filter(|k| fonts.contains_key(*k))?;
                     let (_, cat) = &fonts[dk];
                     if cat.is_gm || cat.matched_for(inst).is_some() {
                         Some(dk.clone())
@@ -502,6 +860,30 @@ impl AmbientController {
     pub fn status(&self) -> AmbientStatus {
         let genre = self.genre();
         let intensity = self.intensity();
+        if genre == Genre::Nature {
+            let section = if intensity < 0.25 {
+                "Hushed"
+            } else if intensity < 0.45 {
+                "Gentle"
+            } else if intensity < 0.65 {
+                "Natural"
+            } else if intensity < 0.85 {
+                "Lively"
+            } else {
+                "Stormy"
+            };
+            return AmbientStatus {
+                genre,
+                intensity,
+                intensity_label: intensity_label(intensity),
+                key_name: self.soundscape_summary(),
+                bpm: 0.0,
+                section,
+                sound_engine: self.nature_sound_engine(),
+                soundfont_loaded: None,
+                using_soundfont: false,
+            };
+        }
         let sf_name = self.soundfont_name();
         let resolved = self.resolved_channel_fonts_for(genre);
         let mut active_names: Vec<&str> = Vec::new();
@@ -535,6 +917,7 @@ impl AmbientController {
 
     /// Deterministic engine constructor for unit tests.
     pub fn engine_with_seed(&self, seed: u64) -> AmbientEngine {
+        self.ensure_nature_samples_ready();
         AmbientEngine::with_seed(self.clone(), seed)
     }
 }
@@ -603,7 +986,9 @@ pub struct AmbientEngine {
     rng: Rng,
     active_genre: Genre,
     smoothed_intensity: f32,
+    smoothed_backdrop: f32,
     last_variation: u64,
+    last_sample_seq: u64,
     fade_gain: f32,
     fade_out: bool,
     pending_reseed: bool,
@@ -614,6 +999,7 @@ pub struct AmbientEngine {
     jazz: JazzComposer,
     rock: RockComposer,
     electronic: ElectronicComposer,
+    nature: NatureEngine,
     rack: Vec<(String, SoundFontEngine)>,
     targets: [ChannelTarget; 4],
     sf_acc_l: [f32; BLOCK_FRAMES],
@@ -632,13 +1018,17 @@ impl AmbientEngine {
     pub fn with_seed(ctrl: AmbientController, seed: u64) -> Self {
         let genre = ctrl.genre();
         let intensity = ctrl.intensity();
+        let initial_layers = ctrl.sound_layers();
+        let initial_backdrop = ctrl.backdrop_level();
         let variation = ctrl.shared.variation_seq.load(Ordering::Relaxed);
         let mut engine = AmbientEngine {
             ctrl,
             rng: Rng::new(seed),
             active_genre: genre,
             smoothed_intensity: intensity,
+            smoothed_backdrop: initial_backdrop,
             last_variation: variation,
+            last_sample_seq: u64::MAX,
             fade_gain: 0.0,
             fade_out: false,
             pending_reseed: false,
@@ -649,6 +1039,7 @@ impl AmbientEngine {
             jazz: JazzComposer::new(seed ^ 0x4A22_C001),
             rock: RockComposer::new(seed ^ 0x70C4_B001),
             electronic: ElectronicComposer::new(seed ^ 0xE1EC_7204),
+            nature: NatureEngine::new(seed ^ 0x4E41_5455, initial_layers),
             rack: Vec::new(),
             targets: [ChannelTarget::Dsp; 4],
             sf_acc_l: [0.0; BLOCK_FRAMES],
@@ -658,8 +1049,18 @@ impl AmbientEngine {
             telemetry_frames: 0,
         };
         engine.sync_soundfonts();
+        engine.sync_nature_samples();
         engine.publish_telemetry();
         engine
+    }
+
+    fn sync_nature_samples(&mut self) {
+        let seq = self.ctrl.shared.sample_seq.load(Ordering::Relaxed);
+        if seq != self.last_sample_seq {
+            self.last_sample_seq = seq;
+            self.nature.set_layer_sources(self.ctrl.resolved_layer_sources());
+            self.publish_telemetry();
+        }
     }
 
     fn sync_soundfonts(&mut self) {
@@ -737,8 +1138,11 @@ impl AmbientEngine {
             Genre::Jazz => (self.jazz.key.display_name(), self.jazz.bpm, self.jazz.section.label()),
             Genre::Rock => (self.rock.key.display_name(), self.rock.bpm, self.rock.section.label()),
             Genre::Electronic => (self.electronic.key.display_name(), self.electronic.bpm, self.electronic.section.label()),
+            Genre::Nature => (self.ctrl.soundscape_summary(), 0.0, self.nature.section_label(self.smoothed_intensity)),
         };
-        let sound_engine = if self.active_genre.instruments().is_empty() {
+        let sound_engine = if self.active_genre == Genre::Nature {
+            self.ctrl.nature_sound_engine()
+        } else if self.active_genre.instruments().is_empty() {
             "Built-in Synth".into()
         } else {
             let mut active_names: Vec<&str> = Vec::new();
@@ -766,9 +1170,12 @@ impl AmbientEngine {
             return;
         }
         self.sync_soundfonts();
+        self.sync_nature_samples();
 
         let target_genre = self.ctrl.genre();
         let target_intensity = self.ctrl.intensity();
+        self.nature.set_target_levels(self.ctrl.sound_layers());
+        let target_backdrop = self.ctrl.backdrop_level();
         let var_seq = self.ctrl.shared.variation_seq.load(Ordering::Relaxed);
         if var_seq != self.last_variation {
             self.last_variation = var_seq;
@@ -784,9 +1191,11 @@ impl AmbientEngine {
         while frame_offset < total_frames {
             let chunk = (total_frames - frame_offset).min(BLOCK_FRAMES);
 
-            // Smooth intensity changes so slider drags never cause clicks or jumps.
+            // Smooth intensity and backdrop changes so slider drags never cause clicks or jumps.
             let alpha = 1.0 - (-((chunk as f32) / (0.25 * SAMPLE_RATE as f32))).exp();
             self.smoothed_intensity += (target_intensity - self.smoothed_intensity) * alpha;
+            let bd_alpha = 1.0 - (-((chunk as f32) / (0.15 * SAMPLE_RATE as f32))).exp();
+            self.smoothed_backdrop += (target_backdrop - self.smoothed_backdrop) * bd_alpha;
 
             match self.active_genre {
                 Genre::Classical => {
@@ -825,6 +1234,7 @@ impl AmbientEngine {
                     self.electronic.advance_block(chunk, self.smoothed_intensity, &mut self.dsp, &mut self.drums);
                     self.fx.set_delay_seconds(60.0 / self.electronic.bpm.max(40.0) * 0.75);
                 }
+                Genre::Nature => {}
             }
 
             for i in 0..chunk {
@@ -874,6 +1284,9 @@ impl AmbientEngine {
                                 Genre::Electronic => {
                                     self.electronic.reseed(seed, &mut self.dsp);
                                 }
+                                Genre::Nature => {
+                                    self.nature.reseed(seed);
+                                }
                             }
                         }
                         self.publish_telemetry();
@@ -882,68 +1295,92 @@ impl AmbientEngine {
                     self.fade_gain = (self.fade_gain + fade_step).min(1.0);
                 }
 
-                let (dry_l, dry_r, del_l, del_r, del_wet, del_fb, rev_wet, rev_room, warmth) = match self.active_genre {
-                    Genre::Classical => {
-                        let (dl_dsp, dr_dsp, del_l_dsp, del_r_dsp) = self.dsp.next_frame();
-                        let sf_l = self.sf_acc_l[i] * 0.85;
-                        let sf_r = self.sf_acc_r[i] * 0.85;
-                        (
-                            dl_dsp + sf_l,
-                            dr_dsp + sf_r,
-                            del_l_dsp + sf_l * 0.04,
-                            del_r_dsp + sf_r * 0.04,
-                            0.08,
-                            0.25,
-                            0.42,
-                            0.78,
-                            0.14,
-                        )
-                    }
-                    Genre::Jazz => {
-                        let (dl_dsp, dr_dsp, del_l_dsp, del_r_dsp) = self.dsp.next_frame();
-                        let (kl, kr) = self.drums.next_frame();
-                        let sf_l = self.sf_acc_l[i] * 0.85;
-                        let sf_r = self.sf_acc_r[i] * 0.85;
-                        (
-                            dl_dsp + kl + sf_l,
-                            dr_dsp + kr + sf_r,
-                            del_l_dsp + sf_l * 0.02,
-                            del_r_dsp + sf_r * 0.02,
-                            0.04,
-                            0.20,
-                            0.28,
-                            0.64,
-                            0.16,
-                        )
-                    }
-                    Genre::Rock => {
-                        let (dl_dsp, dr_dsp, del_l_dsp, del_r_dsp) = self.dsp.next_frame();
-                        let (kl, kr) = self.drums.next_frame();
-                        let sf_l = self.sf_acc_l[i] * 0.85;
-                        let sf_r = self.sf_acc_r[i] * 0.85;
-                        let del_wet = 0.26 - 0.14 * self.smoothed_intensity;
-                        (
-                            dl_dsp + kl + sf_l,
-                            dr_dsp + kr + sf_r,
-                            del_l_dsp + sf_l * 0.14,
-                            del_r_dsp + sf_r * 0.14,
+                let (fx_l, fx_r) = if self.active_genre == Genre::Nature {
+                    let (nl, nr) = self.nature.next_frame(self.smoothed_intensity);
+                    self.fx.process_clean(nl, nr)
+                } else {
+                    let (dry_l, dry_r, del_l, del_r, del_wet, del_fb, rev_wet, rev_room, warmth) = match self.active_genre {
+                        Genre::Classical => {
+                            let (dl_dsp, dr_dsp, del_l_dsp, del_r_dsp) = self.dsp.next_frame();
+                            let sf_l = self.sf_acc_l[i] * 0.85;
+                            let sf_r = self.sf_acc_r[i] * 0.85;
+                            (
+                                dl_dsp + sf_l,
+                                dr_dsp + sf_r,
+                                del_l_dsp + sf_l * 0.04,
+                                del_r_dsp + sf_r * 0.04,
+                                0.08,
+                                0.25,
+                                0.42,
+                                0.78,
+                                0.14,
+                            )
+                        }
+                        Genre::Jazz => {
+                            let (dl_dsp, dr_dsp, del_l_dsp, del_r_dsp) = self.dsp.next_frame();
+                            let (kl, kr) = self.drums.next_frame();
+                            let sf_l = self.sf_acc_l[i] * 0.85;
+                            let sf_r = self.sf_acc_r[i] * 0.85;
+                            (
+                                dl_dsp + kl + sf_l,
+                                dr_dsp + kr + sf_r,
+                                del_l_dsp + sf_l * 0.02,
+                                del_r_dsp + sf_r * 0.02,
+                                0.04,
+                                0.20,
+                                0.28,
+                                0.64,
+                                0.16,
+                            )
+                        }
+                        Genre::Rock => {
+                            let (dl_dsp, dr_dsp, del_l_dsp, del_r_dsp) = self.dsp.next_frame();
+                            let (kl, kr) = self.drums.next_frame();
+                            let sf_l = self.sf_acc_l[i] * 0.85;
+                            let sf_r = self.sf_acc_r[i] * 0.85;
+                            let del_wet = 0.26 - 0.14 * self.smoothed_intensity;
+                            (
+                                dl_dsp + kl + sf_l,
+                                dr_dsp + kr + sf_r,
+                                del_l_dsp + sf_l * 0.14,
+                                del_r_dsp + sf_r * 0.14,
+                                del_wet,
+                                0.36,
+                                0.26,
+                                0.62,
+                                0.12,
+                            )
+                        }
+                        Genre::Electronic => {
+                            let (sl, sr, dl, dr) = self.dsp.next_frame();
+                            let (kl, kr) = self.drums.next_frame();
+                            let del_wet = 0.36 + 0.12 * (1.0 - self.smoothed_intensity);
+                            let rev_wet = 0.38 - 0.10 * self.smoothed_intensity;
+                            (sl + kl, sr + kr, dl, dr, del_wet, 0.48, rev_wet, 0.82, 0.10)
+                        }
+                        Genre::Nature => unreachable!(),
+                    };
+
+                    if self.smoothed_backdrop > 0.0005 {
+                        let (nl, nr) = self.nature.next_frame(self.smoothed_intensity);
+                        let gain = self.smoothed_backdrop * 0.55;
+                        self.fx.process_with_bed(
+                            dry_l,
+                            dry_r,
+                            del_l,
+                            del_r,
                             del_wet,
-                            0.36,
-                            0.26,
-                            0.62,
-                            0.12,
+                            del_fb,
+                            rev_wet,
+                            rev_room,
+                            warmth,
+                            nl * gain,
+                            nr * gain,
                         )
-                    }
-                    Genre::Electronic => {
-                        let (sl, sr, dl, dr) = self.dsp.next_frame();
-                        let (kl, kr) = self.drums.next_frame();
-                        let del_wet = 0.36 + 0.12 * (1.0 - self.smoothed_intensity);
-                        let rev_wet = 0.38 - 0.10 * self.smoothed_intensity;
-                        (sl + kl, sr + kr, dl, dr, del_wet, 0.48, rev_wet, 0.82, 0.10)
+                    } else {
+                        self.fx.process(dry_l, dry_r, del_l, del_r, del_wet, del_fb, rev_wet, rev_room, warmth)
                     }
                 };
-
-                let (fx_l, fx_r) = self.fx.process(dry_l, dry_r, del_l, del_r, del_wet, del_fb, rev_wet, rev_room, warmth);
                 let idx = (frame_offset + i) * 2;
                 out[idx] = fx_l * self.fade_gain;
                 out[idx + 1] = fx_r * self.fade_gain;
@@ -1014,12 +1451,19 @@ mod tests {
     }
 
     #[test]
+    fn nature_produces_clean_audio_across_intensities() {
+        for int in [0.1, 0.5, 0.9] {
+            assert_audible_and_clean(Genre::Nature, int);
+        }
+    }
+
+    #[test]
     fn genre_switch_and_variation_crossfade_smoothly() {
         let ctrl = AmbientController::new(Genre::Classical, 0.5);
         let mut eng = ctrl.engine_with_seed(42);
         let mut buf = vec![0.0f32; 4096];
         eng.render_stereo(&mut buf);
-        for target in [Genre::Jazz, Genre::Rock, Genre::Electronic] {
+        for target in [Genre::Jazz, Genre::Rock, Genre::Electronic, Genre::Nature] {
             ctrl.set_genre(target);
             for _ in 0..30 {
                 eng.render_stereo(&mut buf);
@@ -1032,6 +1476,102 @@ mod tests {
             eng.render_stereo(&mut buf);
             assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 0.96));
         }
+    }
+
+    #[test]
+    fn music_with_nature_backdrop_renders_cleanly() {
+        let ctrl = AmbientController::new(Genre::Classical, 0.5);
+        ctrl.apply_soundscape_preset(SoundscapePreset::RainAndFireplace);
+        ctrl.set_backdrop_level(0.45);
+        let mut eng = ctrl.engine_with_seed(0xBEEF_1234);
+        let mut buf = vec![0.0f32; SAMPLE_RATE as usize * 2];
+        let mut sum_sq = 0.0f64;
+        for _ in 0..2 {
+            eng.render_stereo(&mut buf);
+            for &s in &buf {
+                assert!(s.is_finite() && s.abs() <= 0.96);
+                sum_sq += (s as f64) * (s as f64);
+            }
+        }
+        let rms = (sum_sq / (SAMPLE_RATE as f64 * 4.0)).sqrt();
+        assert!(rms > 0.005, "music + backdrop too quiet (rms={rms})");
+    }
+
+    #[test]
+    fn nature_status_reports_scene_without_soundfont() {
+        let ctrl = AmbientController::new(Genre::Nature, 0.5);
+        ctrl.apply_soundscape_preset(SoundscapePreset::Thunderstorm);
+        let st = ctrl.status();
+        assert_eq!(st.genre, Genre::Nature);
+        assert_eq!(st.key_name, "Thunderstorm");
+        assert_eq!(st.bpm, 0.0);
+        assert_eq!(st.sound_engine, "Starter Samples · Nature & Noise");
+        assert!(!st.using_soundfont);
+
+        ctrl.apply_soundscape_preset(SoundscapePreset::PinkNoise);
+        assert_eq!(ctrl.status().sound_engine, "Pure DSP · Nature & Noise");
+    }
+
+    #[test]
+    fn nature_soundscape_samples_render_all_presets_cleanly() {
+        let ctrl = AmbientController::new(Genre::Nature, 0.65);
+        for preset in SoundscapePreset::ALL {
+            ctrl.apply_soundscape_preset(preset);
+            let mut eng = ctrl.engine_with_seed(0x5A17_0001);
+            let mut buf = vec![0.0f32; SAMPLE_RATE as usize * 2];
+            let mut sum_sq = 0.0f64;
+            let mut peak = 0.0f32;
+            for _ in 0..2 {
+                eng.render_stereo(&mut buf);
+                for &s in &buf {
+                    assert!(s.is_finite(), "non-finite sample for preset {preset:?}");
+                    let a = s.abs();
+                    assert!(a <= 0.96, "clipping sample {a} for preset {preset:?}");
+                    peak = peak.max(a);
+                    sum_sq += (s as f64) * (s as f64);
+                }
+            }
+            let rms = (sum_sq / (SAMPLE_RATE as f64 * 4.0)).sqrt();
+            assert!(rms > 0.01, "{preset:?} too quiet with starter samples (rms={rms})");
+            assert!(peak > 0.03, "{preset:?} peak too low ({peak})");
+        }
+    }
+
+    #[test]
+    fn custom_sample_routing_and_dsp_fallback_work() {
+        let dir = std::env::temp_dir().join(format!("localbeat-custom-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("MyStorm.wav");
+        std::fs::write(&wav_path, crate::samples::make_test_wav(1.2, 44_100)).unwrap();
+
+        let ctrl = AmbientController::new(Genre::Nature, 0.6);
+        let key = ctrl.preload_soundscape_sample(&wav_path).unwrap();
+        assert_eq!(key, "MyStorm.wav");
+
+        ctrl.set_sound_layers({
+            let mut lvls = [0.0; SoundLayer::COUNT];
+            lvls[SoundLayer::RoofRain as usize] = 0.8;
+            lvls
+        });
+        ctrl.set_sample_route(SoundLayer::RoofRain, SampleRoute::Custom(key.clone()));
+        assert_eq!(ctrl.status().sound_engine, "Custom · MyStorm");
+
+        let mut eng = ctrl.engine_with_seed(0x99);
+        let mut buf = vec![0.0f32; 8192];
+        for _ in 0..8 {
+            eng.render_stereo(&mut buf);
+            assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 0.96));
+        }
+
+        ctrl.set_sample_route(SoundLayer::RoofRain, SampleRoute::BuiltinDsp);
+        assert_eq!(ctrl.status().sound_engine, "Pure DSP · Nature & Noise");
+
+        ctrl.set_sample_route(SoundLayer::RoofRain, SampleRoute::Custom(key.clone()));
+        ctrl.unload_soundscape_sample(&key);
+        assert_eq!(ctrl.sample_route(SoundLayer::RoofRain), SampleRoute::Default);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

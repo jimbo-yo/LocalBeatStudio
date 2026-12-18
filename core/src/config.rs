@@ -107,6 +107,12 @@ pub struct Prefs {
     pub ambient_presets: BTreeMap<String, [i32; 2]>,
     /// Sync SoundFonts & instrument mixes with the music server automatically.
     pub ambient_auto_sync: bool,
+    /// Saved Nature & Noise soundscape layer mix (`layer_key -> 0.0..=1.0`).
+    pub ambient_nature_layers: BTreeMap<String, f32>,
+    /// Per-layer soundscape source overrides (`layer_key -> "dsp"` or custom sample path).
+    pub ambient_nature_routes: BTreeMap<String, String>,
+    /// Optional Nature & Noise backdrop mix level (`0.0..=1.0`) layered behind music genres.
+    pub ambient_nature_backdrop: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -343,6 +349,9 @@ impl Default for Prefs {
             ambient_instruments: BTreeMap::new(),
             ambient_presets: BTreeMap::new(),
             ambient_auto_sync: false,
+            ambient_nature_layers: BTreeMap::new(),
+            ambient_nature_routes: BTreeMap::new(),
+            ambient_nature_backdrop: 0.0,
         }
     }
 }
@@ -462,6 +471,38 @@ impl Prefs {
                 })
                 .unwrap_or_default(),
             ambient_auto_sync: v.get("ambient_auto_sync").and_then(|x| x.as_bool()).unwrap_or(false),
+            ambient_nature_layers: v
+                .get("ambient_nature_layers")
+                .and_then(|x| x.as_object())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, val)| {
+                            let f = val.as_f64()? as f32;
+                            f.is_finite().then(|| (k.clone(), f.clamp(0.0, 1.0)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            ambient_nature_routes: v
+                .get("ambient_nature_routes")
+                .and_then(|x| x.as_object())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, val)| {
+                            val.as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| (k.clone(), s.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            ambient_nature_backdrop: v
+                .get("ambient_nature_backdrop")
+                .and_then(|x| x.as_f64())
+                .map(|x| x as f32)
+                .filter(|f| f.is_finite())
+                .map(|f| f.clamp(0.0, 1.0))
+                .unwrap_or(d.ambient_nature_backdrop),
         }
     }
 
@@ -497,6 +538,9 @@ impl Prefs {
         v["ambient_instruments"] = serde_json::to_value(&self.ambient_instruments)?;
         v["ambient_presets"] = serde_json::to_value(&self.ambient_presets)?;
         v["ambient_auto_sync"] = self.ambient_auto_sync.into();
+        v["ambient_nature_layers"] = serde_json::to_value(&self.ambient_nature_layers)?;
+        v["ambient_nature_routes"] = serde_json::to_value(&self.ambient_nature_routes)?;
+        v["ambient_nature_backdrop"] = self.ambient_nature_backdrop.into();
         v["last_space"] = match &self.last_space {
             Some((total, free, music, date)) => serde_json::json!({"total": total, "free": free, "music": music, "date": date}),
             None => serde_json::Value::Null,
@@ -631,6 +675,15 @@ mod tests {
                 ("jazz_drums".into(), [128, 40]),
             ]),
             ambient_auto_sync: true,
+            ambient_nature_layers: BTreeMap::from([
+                ("ocean".into(), 0.75),
+                ("rain".into(), 0.5),
+            ]),
+            ambient_nature_routes: BTreeMap::from([
+                ("roof_rain".into(), "/soundscapes/PorchRain.ogg".into()),
+                ("wind".into(), "dsp".into()),
+            ]),
+            ambient_nature_backdrop: 0.25,
         };
         p.save(&s).unwrap();
         assert_eq!(Prefs::load(&s), p);

@@ -14,7 +14,8 @@ use jni::objects::{JClass, JFloatArray, JString};
 use jni::sys::{JNI_TRUE, jboolean, jfloat, jint, jlong, jstring};
 use localbeat_ambient::{
     AmbientController, AmbientEngine, AmbientStatus, Genre, Instrument, InstrumentRoute,
-    SAMPLE_RATE, SoundFontCatalog, inspect_soundfont_file,
+    SAMPLE_RATE, SampleInfo, SampleRoute, SoundFontCatalog, SoundLayer, SoundscapePreset,
+    inspect_sample_file, inspect_soundfont_file,
 };
 use serde::Serialize;
 
@@ -67,6 +68,7 @@ pub fn genre_from_id(id: i32) -> Genre {
         1 => Genre::Jazz,
         2 => Genre::Rock,
         3 => Genre::Electronic,
+        4 => Genre::Nature,
         _ => Genre::Classical,
     }
 }
@@ -77,6 +79,7 @@ pub fn genre_to_id(genre: Genre) -> i32 {
         Genre::Jazz => 1,
         Genre::Rock => 2,
         Genre::Electronic => 3,
+        Genre::Nature => 4,
     }
 }
 
@@ -237,6 +240,130 @@ pub fn apply_preset(ctrl: &AmbientController, inst_key: &str, bank: i32, patch: 
     let choice = if bank < 0 { None } else { Some((bank, patch)) };
     ctrl.set_instrument_preset(inst, choice);
     true
+}
+
+#[derive(Serialize)]
+struct SoundscapeDto {
+    preset: Option<&'static str>,
+    summary: String,
+    backdrop: f32,
+    layers: BTreeMap<&'static str, f32>,
+    routes: BTreeMap<&'static str, String>,
+}
+
+#[derive(Serialize)]
+struct SampleInfoDto {
+    name: String,
+    duration_secs: f32,
+    sample_rate: u32,
+    channels: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggested_layer: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct InspectSampleResultDto {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    info: Option<SampleInfoDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+pub fn inspect_soundscape_sample_json(path: &Path) -> String {
+    let dto = match inspect_sample_file(path) {
+        Ok(SampleInfo {
+            name,
+            duration_secs,
+            sample_rate,
+            channels,
+            suggested_layer,
+        }) => InspectSampleResultDto {
+            ok: true,
+            info: Some(SampleInfoDto {
+                name,
+                duration_secs,
+                sample_rate,
+                channels,
+                suggested_layer: suggested_layer.map(SoundLayer::key),
+            }),
+            error: None,
+        },
+        Err(e) => InspectSampleResultDto {
+            ok: false,
+            info: None,
+            error: Some(format!("{e:#}")),
+        },
+    };
+    serde_json::to_string(&dto).unwrap_or_else(|_| r#"{"ok":false,"error":"serialization failed"}"#.into())
+}
+
+pub fn apply_sample_route(
+    ctrl: &AmbientController,
+    layer_key: &str,
+    mode: i32,
+    sample_key: Option<&str>,
+) -> bool {
+    let Some(layer) = SoundLayer::from_key(layer_key) else {
+        return false;
+    };
+    if !layer.supports_samples() {
+        return false;
+    }
+    let route = match mode {
+        1 => SampleRoute::BuiltinDsp,
+        2 => match sample_key.filter(|s| !s.is_empty()) {
+            Some(k) => SampleRoute::Custom(k.to_string()),
+            None => SampleRoute::Default,
+        },
+        _ => SampleRoute::Default,
+    };
+    ctrl.set_sample_route(layer, route);
+    true
+}
+
+pub fn apply_sound_layer(ctrl: &AmbientController, layer_key: &str, level: f32) -> bool {
+    let Some(layer) = SoundLayer::from_key(layer_key) else {
+        return false;
+    };
+    ctrl.set_sound_layer(layer, level);
+    true
+}
+
+pub fn apply_soundscape_preset(ctrl: &AmbientController, preset_key: &str) -> bool {
+    let Some(preset) = SoundscapePreset::from_key(preset_key) else {
+        return false;
+    };
+    ctrl.apply_soundscape_preset(preset);
+    true
+}
+
+pub fn soundscape_to_json(ctrl: &AmbientController) -> String {
+    let levels = ctrl.sound_layers();
+    let mut layers = BTreeMap::new();
+    for layer in SoundLayer::ALL {
+        layers.insert(layer.key(), levels[layer as usize]);
+    }
+    let mut routes = BTreeMap::new();
+    for layer in SoundLayer::NATURE {
+        match ctrl.sample_route(layer) {
+            SampleRoute::Default => {}
+            SampleRoute::BuiltinDsp => {
+                routes.insert(layer.key(), "dsp".into());
+            }
+            SampleRoute::Custom(k) => {
+                routes.insert(layer.key(), k);
+            }
+        }
+    }
+    let dto = SoundscapeDto {
+        preset: SoundscapePreset::matching_preset(&levels).map(SoundscapePreset::key),
+        summary: SoundscapePreset::describe_mix(&levels),
+        backdrop: ctrl.backdrop_level(),
+        layers,
+        routes,
+    };
+    serde_json::to_string(&dto).unwrap_or_else(|_| "{}".into())
 }
 
 unsafe fn session_ref<'a>(handle: jlong) -> Option<&'a AmbientSession> {
@@ -543,6 +670,154 @@ pub extern "system" fn Java_com_jimboyo_localbeat_ambient_AmbientNative_nativeIn
     .unwrap_or(std::ptr::null_mut())
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_jimboyo_localbeat_ambient_AmbientNative_nativeSetSoundLayer<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    layer_key: JString<'local>,
+    level: jfloat,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(session) = unsafe { session_ref(handle) }
+            && let Some(key) = get_string(&mut env, &layer_key)
+        {
+            apply_sound_layer(&session.ctrl, &key, level);
+        }
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_jimboyo_localbeat_ambient_AmbientNative_nativeSetSoundscapePreset<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    preset_key: JString<'local>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(session) = unsafe { session_ref(handle) }
+            && let Some(key) = get_string(&mut env, &preset_key)
+        {
+            apply_soundscape_preset(&session.ctrl, &key);
+        }
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_jimboyo_localbeat_ambient_AmbientNative_nativeSetBackdropLevel<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    level: jfloat,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(session) = unsafe { session_ref(handle) } {
+            session.ctrl.set_backdrop_level(level);
+        }
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_jimboyo_localbeat_ambient_AmbientNative_nativeSoundscapeJson<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        let json = match unsafe { session_ref(handle) } {
+            Some(session) => soundscape_to_json(&session.ctrl),
+            None => "{}".into(),
+        };
+        to_jstring(&env, &json)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_jimboyo_localbeat_ambient_AmbientNative_nativePreloadSoundscapeSample<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    path: JString<'local>,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        let res = match (unsafe { session_ref(handle) }, get_string(&mut env, &path)) {
+            (Some(session), Some(p)) => session
+                .ctrl
+                .preload_soundscape_sample(Path::new(&p))
+                .map_err(|e| format!("{e:#}")),
+            (None, _) => Err("invalid ambient session".into()),
+            (_, None) => Err("missing sample path".into()),
+        };
+        to_jstring(&env, &result_json(res))
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_jimboyo_localbeat_ambient_AmbientNative_nativeUnloadSoundscapeSample<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    key: JString<'local>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(session) = unsafe { session_ref(handle) }
+            && let Some(k) = get_string(&mut env, &key)
+        {
+            session.ctrl.unload_soundscape_sample(&k);
+        }
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_jimboyo_localbeat_ambient_AmbientNative_nativeSetSampleRoute<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    layer_key: JString<'local>,
+    mode: jint,
+    sample_key: JString<'local>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(session) = unsafe { session_ref(handle) }
+            && let Some(layer) = get_string(&mut env, &layer_key)
+        {
+            let key = get_string(&mut env, &sample_key);
+            apply_sample_route(&session.ctrl, &layer, mode, key.as_deref());
+        }
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_jimboyo_localbeat_ambient_AmbientNative_nativeClearSampleRoutes<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(session) = unsafe { session_ref(handle) } {
+            session.ctrl.clear_sample_routes();
+        }
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_jimboyo_localbeat_ambient_AmbientNative_nativeInspectSoundscapeSampleJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        let json = match get_string(&mut env, &path) {
+            Some(p) => inspect_soundscape_sample_json(Path::new(&p)),
+            None => r#"{"ok":false,"error":"missing sample path"}"#.into(),
+        };
+        to_jstring(&env, &json)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,5 +869,107 @@ mod tests {
             serde_json::from_str(&inspect_soundfont_json(Path::new("no-such-file.sf2"))).unwrap();
         assert_eq!(json["ok"], false);
         assert!(json["error"].as_str().is_some_and(|e| !e.is_empty()));
+    }
+
+    #[test]
+    fn nature_genre_soundscape_and_backdrop_helpers_work() {
+        assert_eq!(genre_from_id(4), Genre::Nature);
+        assert_eq!(genre_to_id(Genre::Nature), 4);
+
+        let session = AmbientSession::new(4, 0.55);
+        let mut buf = vec![0.0f32; 4096];
+        let frames = session.render_into(&mut buf);
+        assert_eq!(frames, 2048);
+        assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 0.96));
+
+        assert!(apply_soundscape_preset(&session.ctrl, "thunderstorm"));
+        assert!(!apply_soundscape_preset(&session.ctrl, "invalid_preset"));
+        assert!(apply_sound_layer(&session.ctrl, "fireplace", 0.5));
+        assert!(!apply_sound_layer(&session.ctrl, "invalid_layer", 0.5));
+        session.ctrl.set_backdrop_level(0.35);
+
+        let json: serde_json::Value = serde_json::from_str(&soundscape_to_json(&session.ctrl)).unwrap();
+        assert_eq!(json["summary"], "Rain + Thunder +2");
+        assert!(json["preset"].is_null());
+        assert!((json["backdrop"].as_f64().unwrap() - 0.35).abs() < 1e-4);
+        assert!((json["layers"]["fireplace"].as_f64().unwrap() - 0.5).abs() < 1e-4);
+
+        for preset_key in ["rain_on_roof", "indoor_storm", "tin_roof_rain"] {
+            assert!(apply_soundscape_preset(&session.ctrl, preset_key), "missing preset {preset_key}");
+        }
+        assert!(apply_sound_layer(&session.ctrl, "roof_rain", 0.65));
+        assert!(apply_sound_layer(&session.ctrl, "tin_roof_rain", 0.55));
+        let json2: serde_json::Value = serde_json::from_str(&soundscape_to_json(&session.ctrl)).unwrap();
+        assert!((json2["layers"]["roof_rain"].as_f64().unwrap() - 0.65).abs() < 1e-4);
+        assert!((json2["layers"]["tin_roof_rain"].as_f64().unwrap() - 0.55).abs() < 1e-4);
+
+        // Backdrop mixed behind a musical genre renders cleanly.
+        session.ctrl.set_genre(Genre::Classical);
+        for _ in 0..8 {
+            session.render_into(&mut buf);
+            assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 0.96));
+        }
+    }
+
+    #[test]
+    fn soundscape_sample_inspect_and_route_helpers_work() {
+        let dir = std::env::temp_dir().join(format!("localbeat-jni-sample-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bad = dir.join("invalid.mp3");
+        std::fs::write(&bad, b"not-audio").unwrap();
+        let bad_json: serde_json::Value =
+            serde_json::from_str(&inspect_soundscape_sample_json(&bad)).unwrap();
+        assert_eq!(bad_json["ok"], false);
+
+        let wav = dir.join("Porch_Thunder_Test.wav");
+        let sr = 22_050u32;
+        let frames = sr as usize;
+        let data_bytes = (frames * 2) as u32;
+        let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&sr.to_le_bytes());
+        bytes.extend_from_slice(&(sr * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let s = (((i % 100) as f32 / 100.0 - 0.5) * 16000.0) as i16;
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&wav, bytes).unwrap();
+
+        let ok_json: serde_json::Value =
+            serde_json::from_str(&inspect_soundscape_sample_json(&wav)).unwrap();
+        assert_eq!(ok_json["ok"], true);
+        assert_eq!(ok_json["info"]["name"], "Porch_Thunder_Test.wav");
+        assert_eq!(ok_json["info"]["sample_rate"], 22_050);
+        assert_eq!(ok_json["info"]["suggested_layer"], "thunder");
+
+        let ctrl = AmbientController::new(Genre::Nature, 0.5);
+        let loaded_key = ctrl.preload_soundscape_sample(&wav).unwrap();
+        assert_eq!(loaded_key, "Porch_Thunder_Test.wav");
+        assert!(apply_sample_route(&ctrl, "thunder", 2, Some(&loaded_key)));
+        assert!(apply_sample_route(&ctrl, "roof_rain", 1, None));
+        assert!(!apply_sample_route(&ctrl, "white_noise", 2, Some(&loaded_key)));
+
+        let snap: serde_json::Value = serde_json::from_str(&soundscape_to_json(&ctrl)).unwrap();
+        assert_eq!(snap["routes"]["thunder"], "Porch_Thunder_Test.wav");
+        assert_eq!(snap["routes"]["roof_rain"], "dsp");
+
+        ctrl.ensure_nature_samples_ready();
+        let mut eng = ctrl.engine_with_seed(55);
+        let mut buf = vec![0.0f32; 4096];
+        eng.render_stereo(&mut buf);
+        assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 0.96));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, RichText, Stroke};
 use localbeat_ambient::{
     AmbientController, AmbientEngine, Genre, Instrument, InstrumentRoute, SAMPLE_RATE,
-    SoundFontCatalog, discover_soundfonts, import_soundfont, inspect_soundfont_file,
-    remove_soundfont,
+    SoundFontCatalog, SoundLayer, SoundscapePreset, discover_soundfonts, import_soundfont,
+    inspect_soundfont_file, remove_soundfont,
 };
 use localbeat_core::config::{Prefs, Settings};
 use localbeat_core::subsonic::{ServerAmbientMix, ServerSoundFontPack, Subsonic};
@@ -48,7 +48,11 @@ impl LiveSource for AmbientLiveSource {
 
     fn subtitle(&self) -> String {
         let st = self.ctrl.status();
-        format!("{} · {} · {:.0} BPM", st.intensity_label, st.key_name, st.bpm)
+        if st.bpm > 0.0 {
+            format!("{} · {} · {:.0} BPM", st.intensity_label, st.key_name, st.bpm)
+        } else {
+            format!("{} · {}", st.intensity_label, st.key_name)
+        }
     }
 }
 
@@ -235,6 +239,25 @@ impl AmbientTab {
                 if let Some(inst) = Instrument::from_key(k) {
                     self.controller.set_instrument_preset(inst, Some((bank, patch)));
                 }
+            }
+            if !prefs.ambient_nature_layers.is_empty() {
+                let mut levels = [0.0f32; SoundLayer::COUNT];
+                let mut any = false;
+                for (k, &val) in &prefs.ambient_nature_layers {
+                    if let Some(layer) = SoundLayer::from_key(k) {
+                        let v = val.clamp(0.0, 1.0);
+                        levels[layer as usize] = v;
+                        if v > 0.0 {
+                            any = true;
+                        }
+                    }
+                }
+                if any {
+                    self.controller.set_sound_layers(levels);
+                }
+            }
+            if prefs.ambient_nature_backdrop > 0.0 {
+                self.controller.set_backdrop_level(prefs.ambient_nature_backdrop);
             }
             if server_configured(prefs) {
                 let task = if prefs.ambient_auto_sync {
@@ -771,6 +794,207 @@ impl AmbientTab {
         self.maybe_auto_push_mix(prefs);
     }
 
+    fn save_nature_prefs(&mut self, settings: &Settings, prefs: &mut Prefs) {
+        let levels = self.controller.sound_layers();
+        prefs.ambient_nature_layers.clear();
+        for layer in SoundLayer::ALL {
+            let v = levels[layer as usize];
+            if v > 0.005 {
+                prefs.ambient_nature_layers.insert(layer.key().into(), v);
+            }
+        }
+        prefs.ambient_nature_backdrop = self.controller.backdrop_level();
+        if let Err(e) = prefs.save(settings) {
+            self.error = Some(format!("Couldn't save soundscape settings: {e:#}"));
+        }
+    }
+
+    fn nature_layer_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        layers: &[SoundLayer],
+        id_prefix: &str,
+        settings: &Settings,
+        prefs: &mut Prefs,
+    ) {
+        let p = theme::pal(ui);
+        let levels = self.controller.sound_layers();
+        egui::Grid::new(id_prefix).num_columns(3).spacing([12.0, 6.0]).show(ui, |ui| {
+            for &layer in layers {
+                let cur = levels[layer as usize];
+                let active = cur > 0.005;
+                let toggle_kind = if active { Kind::Primary } else { Kind::Secondary };
+                let btn = theme::button(ui, None, layer.label(), toggle_kind)
+                    .on_hover_text(format!("{}\nClick to toggle On/Off", layer.description()));
+                if btn.clicked() {
+                    let next = if active { 0.0 } else { 0.75 };
+                    self.controller.set_sound_layer(layer, next);
+                    self.save_nature_prefs(settings, prefs);
+                }
+
+                let mut val = cur;
+                let slider_w = (ui.available_width() - 56.0).clamp(140.0, 440.0);
+                let resp = ui.add_sized(
+                    [slider_w, 22.0],
+                    egui::Slider::new(&mut val, 0.0..=1.0).show_value(false),
+                );
+                if resp.changed() {
+                    self.controller.set_sound_layer(layer, val);
+                }
+                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                    self.save_nature_prefs(settings, prefs);
+                }
+
+                let pct_text = if val > 0.005 {
+                    format!("{:.0}%", val * 100.0)
+                } else {
+                    "Off".to_string()
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.set_min_width(42.0);
+                    ui.label(RichText::new(pct_text).color(if active { p.text } else { p.faint }));
+                });
+                ui.end_row();
+            }
+        });
+    }
+
+    fn nature_mixer_ui(&mut self, ui: &mut egui::Ui, settings: &Settings, prefs: &mut Prefs) {
+        let p = theme::pal(ui);
+        let summary = self.controller.soundscape_summary();
+        let active_preset = self.controller.active_soundscape_preset();
+        let any_active = self.controller.sound_layers().iter().any(|&v| v > 0.005);
+
+        theme::section_label(ui, "Soundscapes & noise mixer");
+        ui.add_space(6.0);
+        theme::card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("Active: {summary}")).font(theme::medium(14.5)).color(p.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(any_active, |ui: &mut egui::Ui| theme::button(ui, None, "Clear", Kind::Secondary))
+                        .on_hover_text("Silence all sound layers")
+                        .clicked()
+                    {
+                        self.controller.set_sound_layers([0.0; SoundLayer::COUNT]);
+                        self.save_nature_prefs(settings, prefs);
+                    }
+                    if theme::button(ui, Some(Icon::Refresh), "Reset", Kind::Secondary)
+                        .on_hover_text("Reset to the default Ocean Waves soundscape")
+                        .clicked()
+                    {
+                        self.controller.apply_soundscape_preset(SoundscapePreset::OceanWaves);
+                        self.save_nature_prefs(settings, prefs);
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            ui.label(RichText::new("Presets").small().color(p.dim));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for preset in SoundscapePreset::ALL {
+                    let kind = if active_preset == Some(preset) { Kind::Primary } else { Kind::Secondary };
+                    if theme::button(ui, None, preset.label(), kind).clicked() {
+                        self.controller.apply_soundscape_preset(preset);
+                        self.save_nature_prefs(settings, prefs);
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+            ui.label(RichText::new("Nature sounds").small().color(p.dim));
+            ui.add_space(4.0);
+            self.nature_layer_rows(ui, &SoundLayer::NATURE, "ambient-nature-layers", settings, prefs);
+
+            ui.add_space(12.0);
+            ui.label(RichText::new("Colored noise").small().color(p.dim));
+            ui.add_space(4.0);
+            self.nature_layer_rows(ui, &SoundLayer::NOISE, "ambient-noise-layers", settings, prefs);
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Blend multiple layers freely — Intensity shapes brightness, storm activity, and wind energy.")
+                    .small()
+                    .color(p.faint),
+            );
+        });
+    }
+
+    fn backdrop_card_ui(&mut self, ui: &mut egui::Ui, settings: &Settings, prefs: &mut Prefs) {
+        const BACKDROP_PRESETS: [SoundscapePreset; 12] = [
+            SoundscapePreset::OceanWaves,
+            SoundscapePreset::SteadyRain,
+            SoundscapePreset::RainOnRoof,
+            SoundscapePreset::IndoorStorm,
+            SoundscapePreset::TinRoofRain,
+            SoundscapePreset::Thunderstorm,
+            SoundscapePreset::ForestBreeze,
+            SoundscapePreset::MountainStream,
+            SoundscapePreset::CozyFireplace,
+            SoundscapePreset::PinkNoise,
+            SoundscapePreset::BrownNoise,
+            SoundscapePreset::WhiteNoise,
+        ];
+
+        let p = theme::pal(ui);
+        let bd = self.controller.backdrop_level();
+        let summary = self.controller.soundscape_summary();
+        let active_preset = self.controller.active_soundscape_preset();
+        let header_status = if bd <= 0.005 {
+            "Off".to_string()
+        } else {
+            format!("{summary} · {:.0}%", bd * 100.0)
+        };
+
+        theme::section_label(ui, "Nature & Noise backdrop (optional)");
+        ui.add_space(6.0);
+        theme::card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(header_status).font(theme::medium(14.5)).color(p.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::button(ui, None, "Open full mixer", Kind::Secondary).clicked() {
+                        self.genre = Genre::Nature;
+                        self.controller.set_genre(Genre::Nature);
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            let mut val = bd;
+            let slider = egui::Slider::new(&mut val, 0.0..=1.0).show_value(false);
+            let resp = ui.add_sized([ui.available_width().min(520.0), 22.0], slider);
+            if resp.changed() {
+                self.controller.set_backdrop_level(val);
+            }
+            if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                self.save_nature_prefs(settings, prefs);
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let off_kind = if bd <= 0.005 { Kind::Primary } else { Kind::Secondary };
+                if theme::button(ui, None, "Off", off_kind).clicked() {
+                    self.controller.set_backdrop_level(0.0);
+                    self.save_nature_prefs(settings, prefs);
+                }
+                for preset in BACKDROP_PRESETS {
+                    let is_active = bd > 0.005 && active_preset == Some(preset);
+                    let kind = if is_active { Kind::Primary } else { Kind::Secondary };
+                    if theme::button(ui, None, preset.label(), kind).clicked() {
+                        self.controller.apply_soundscape_preset(preset);
+                        if bd <= 0.005 {
+                            self.controller.set_backdrop_level(0.35);
+                        }
+                        self.save_nature_prefs(settings, prefs);
+                    }
+                }
+            });
+        });
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, settings: &Settings, prefs: &mut Prefs, player: &Arc<Player>) {
         self.poll_sync(ui.ctx(), settings, prefs);
         self.ensure_soundfont_checked(settings, prefs);
@@ -832,8 +1056,13 @@ impl AmbientTab {
                     if is_live && theme::button(ui, Some(Icon::Stop), "Stop", Kind::Secondary).clicked() {
                         player.stop();
                     }
+                    let var_tip = if self.genre == Genre::Nature {
+                        "Crossfade into fresh wave, rain, and wind patterns"
+                    } else {
+                        "Crossfade into a fresh key, progression and motif"
+                    };
                     if theme::button(ui, Some(Icon::Refresh), "New variation", Kind::Secondary)
-                        .on_hover_text("Crossfade into a fresh key, progression and motif")
+                        .on_hover_text(var_tip)
                         .clicked()
                     {
                         self.controller.next_variation();
@@ -861,7 +1090,9 @@ impl AmbientTab {
                         theme::badge(ui, "Ready", p.dim);
                     }
                     theme::badge(ui, &status.key_name, theme::ACCENT);
-                    theme::badge(ui, &format!("{:.0} BPM", status.bpm), p.dim);
+                    if status.bpm > 0.0 {
+                        theme::badge(ui, &format!("{:.0} BPM", status.bpm), p.dim);
+                    }
                     theme::badge(ui, status.section, p.dim);
                     theme::badge(ui, &status.sound_engine, theme::SAGE);
                 });
@@ -871,12 +1102,12 @@ impl AmbientTab {
             theme::section_label(ui, "Genre");
             ui.add_space(6.0);
 
-            // 2. Genre Selector Cards (2x2 grid for Classical, Jazz, Rock, Electronic)
+            // 2. Genre Selector Cards (2x2 musical genres + full-width Nature & Noise)
             let gap = 12.0;
             let avail = ui.available_width();
             let per_row = 2;
-            let card_w = ((avail - gap * (per_row - 1) as f32) / per_row as f32).max(200.0);
             for row in Genre::ALL.chunks(per_row) {
+                let card_w = ((avail - gap * (row.len() - 1) as f32) / row.len() as f32).max(200.0);
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for &g in row {
@@ -935,7 +1166,12 @@ impl AmbientTab {
                 }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    for (name, preset) in [("Ambient", 0.15), ("Calm", 0.35), ("Steady", 0.55), ("Driving", 0.75), ("Energized", 0.92)] {
+                    let presets = if self.genre == Genre::Nature {
+                        [("Soft", 0.15), ("Calm", 0.35), ("Natural", 0.55), ("Lively", 0.75), ("Full", 0.92)]
+                    } else {
+                        [("Ambient", 0.15), ("Calm", 0.35), ("Steady", 0.55), ("Driving", 0.75), ("Energized", 0.92)]
+                    };
+                    for (name, preset) in presets {
                         let active = (self.intensity - preset).abs() < 0.04;
                         let kind = if active { Kind::Primary } else { Kind::Secondary };
                         if theme::button(ui, None, name, kind).clicked() {
@@ -949,6 +1185,10 @@ impl AmbientTab {
             });
 
             ui.add_space(14.0);
+            if self.genre == Genre::Nature {
+                self.nature_mixer_ui(ui, settings, prefs);
+                return;
+            }
             theme::section_label(ui, &format!("SoundFonts & instrument mix ({})", self.genre.label()));
             ui.add_space(6.0);
 
@@ -1320,6 +1560,9 @@ impl AmbientTab {
                         .color(p.faint),
                 );
             });
+
+            ui.add_space(14.0);
+            self.backdrop_card_ui(ui, settings, prefs);
         });
     }
 }
